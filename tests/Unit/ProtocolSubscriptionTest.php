@@ -397,6 +397,32 @@ class ProtocolSubscriptionTest extends TestCase
         $this->assertStringContainsString('respect-rules: true', $metaTemplate);
         $this->assertStringContainsString('cache-algorithm: arc', $metaTemplate);
 
+        // ClashMeta template lookup MUST prefer all custom.* before any default.*
+        $tmpRoot = sys_get_temp_dir() . '/lotus-clashmeta-tpl-' . bin2hex(random_bytes(6));
+        mkdir($tmpRoot . '/resources/rules', 0700, true);
+        try {
+            file_put_contents($tmpRoot . '/resources/rules/default.clash.yaml', "proxies:\n");
+            $this->assertSame($tmpRoot . '/resources/rules/default.clash.yaml', ClashMeta::resolveTemplatePath($tmpRoot));
+
+            file_put_contents($tmpRoot . '/resources/rules/default.meta.yaml', "proxies:\n");
+            $this->assertSame($tmpRoot . '/resources/rules/default.meta.yaml', ClashMeta::resolveTemplatePath($tmpRoot));
+
+            // custom.clash.yaml MUST beat default.meta.yaml when custom.meta.yaml is absent
+            file_put_contents($tmpRoot . '/resources/rules/custom.clash.yaml', "proxies:\n");
+            $this->assertSame($tmpRoot . '/resources/rules/custom.clash.yaml', ClashMeta::resolveTemplatePath($tmpRoot));
+
+            // custom.meta.yaml wins when present
+            file_put_contents($tmpRoot . '/resources/rules/custom.meta.yaml', "proxies:\n");
+            $this->assertSame($tmpRoot . '/resources/rules/custom.meta.yaml', ClashMeta::resolveTemplatePath($tmpRoot));
+        } finally {
+            foreach (['custom.meta.yaml', 'custom.clash.yaml', 'default.meta.yaml', 'default.clash.yaml'] as $f) {
+                @unlink($tmpRoot . '/resources/rules/' . $f);
+            }
+            @rmdir($tmpRoot . '/resources/rules');
+            @rmdir($tmpRoot . '/resources');
+            @rmdir($tmpRoot);
+        }
+
         $surgeTemplate = file_get_contents(dirname(__DIR__, 2) . '/resources/rules/default.surge.conf');
         $this->assertStringContainsString('network-framework = true', $surgeTemplate);
         $this->assertStringNotContainsString('unpkg.zhimg.com', $surgeTemplate);

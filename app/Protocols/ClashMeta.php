@@ -17,23 +17,28 @@ class ClashMeta
         $this->servers = $servers;
     }
 
+    public static function resolveTemplatePath(string $basePath): ?string
+    {
+        foreach ([
+            $basePath . '/resources/rules/custom.meta.yaml',
+            $basePath . '/resources/rules/custom.clash.yaml',
+            $basePath . '/resources/rules/default.meta.yaml',
+            $basePath . '/resources/rules/default.clash.yaml',
+        ] as $templatePath) {
+            if (file_exists($templatePath)) {
+                return $templatePath;
+            }
+        }
+        return null;
+    }
+
     public function handle()
     {
         $servers = $this->servers;
         $user = $this->user;
         $appName = config('v2board.app_name', 'V2Board');
-        $config = null;
-        foreach ([
-            base_path() . '/resources/rules/custom.meta.yaml',
-            base_path() . '/resources/rules/default.meta.yaml',
-            base_path() . '/resources/rules/custom.clash.yaml',
-            base_path() . '/resources/rules/default.clash.yaml',
-        ] as $templatePath) {
-            if (file_exists($templatePath)) {
-                $config = Yaml::parseFile($templatePath);
-                break;
-            }
-        }
+        $templatePath = self::resolveTemplatePath(base_path());
+        $config = $templatePath !== null ? Yaml::parseFile($templatePath) : null;
         if (!is_array($config)) {
             $config = ['proxies' => [], 'proxy-groups' => []];
         }
