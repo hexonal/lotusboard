@@ -44,57 +44,76 @@ class StatUserJob implements ShouldQueue
     public function handle()
     {
         $recordAt = strtotime(date('Y-m-d'));
-        if ($this->recordType === 'm') {
-            //
+        $serverRate = (float)($this->server['rate'] ?? 1);
+        $now = time();
+
+        $rows = [];
+        foreach ($this->data as $userId => $trafficData) {
+            if (!is_numeric($userId) || !is_array($trafficData) || count($trafficData) < 2) {
+                continue;
+            }
+            $u = (int)$trafficData[0];
+            $d = (int)$trafficData[1];
+            if ($u <= 0 && $d <= 0) {
+                continue;
+            }
+            $rows[(int)$userId] = [
+                'user_id' => (int)$userId,
+                'server_rate' => $serverRate,
+                'u' => $u,
+                'd' => $d,
+                'record_type' => $this->recordType,
+                'record_at' => $recordAt,
+                'created_at' => $now,
+                'updated_at' => $now,
+            ];
         }
+
+        if (empty($rows)) {
+            return;
+        }
+
+        // Sort by user_id to keep lock acquisition order deterministic across concurrent workers.
+        ksort($rows, SORT_NUMERIC);
+        $chunks = array_chunk(array_values($rows), 500);
+
         $attempt = 0;
         $maxAttempts = 3;
-        $existingData = StatUser::where('record_at', $recordAt)
-        ->where('server_rate', $this->server['rate'])
-        ->whereIn('user_id', array_keys($this->data))
-        ->select(['user_id', 'id', 'u', 'd'])
-        ->get()
-        ->keyBy('user_id');
-
-        $insertData = [];
         while ($attempt < $maxAttempts) {
             try {
                 DB::beginTransaction();
-                foreach($this->data as $userId => $trafficData){
-                    if (isset($existingData[$userId])) {
-                        $userdata = StatUser::where('id', $existingData[$userId]['id'])->first();
-                        $userdata->update([
-                            'u' => $userdata['u'] + $trafficData[0],
-                            'd' => $userdata['d'] + $trafficData[1]
-                        ]);
-                    } else {
-                        $insertData[] = [
-                            'user_id' => $userId,
-                            'server_rate' => $this->server['rate'],
-                            'u' => $trafficData[0],
-                            'd' => $trafficData[1],
-                            'record_type' => $this->recordType,
-                            'record_at' => $recordAt
-                        ];
+                foreach ($chunks as $chunk) {
+                    $placeholders = [];
+                    $bindings = [];
+                    foreach ($chunk as $row) {
+                        $placeholders[] = '(?, ?, ?, ?, ?, ?, ?, ?)';
+                        $bindings[] = $row['user_id'];
+                        $bindings[] = $row['server_rate'];
+                        $bindings[] = $row['u'];
+                        $bindings[] = $row['d'];
+                        $bindings[] = $row['record_type'];
+                        $bindings[] = $row['record_at'];
+                        $bindings[] = $row['created_at'];
+                        $bindings[] = $row['updated_at'];
                     }
-                }
-                if (!empty($insertData)) {
-                    collect($insertData)->chunk(500)->each(function ($chunk) {
-                        StatUser::upsert($chunk->toArray(), ['user_id', 'server_rate', 'record_at']);
-                    });
+                    $sql = 'INSERT INTO v2_stat_user (user_id, server_rate, u, d, record_type, record_at, created_at, updated_at) VALUES '
+                        . implode(', ', $placeholders)
+                        . ' ON DUPLICATE KEY UPDATE u = u + VALUES(u), d = d + VALUES(d), updated_at = VALUES(updated_at)';
+                    DB::statement($sql, $bindings);
                 }
                 DB::commit();
                 return;
-            } catch (\Exception $e) {
-                DB::rollback();
-                if (strpos($e->getMessage(), '40001') !== false || strpos(strtolower($e->getMessage()), 'deadlock') !== false) {
+            } catch (\Throwable $e) {
+                DB::rollBack();
+                $msg = $e->getMessage();
+                if (strpos($msg, '40001') !== false || stripos($msg, 'deadlock') !== false) {
                     $attempt++;
                     if ($attempt < $maxAttempts) {
-                        sleep(pow(2, $attempt));
+                        sleep((int)pow(2, $attempt));
                         continue;
                     }
                 }
-                abort(500, '用户统计数据失败'. $e->getMessage());
+                throw new \RuntimeException('用户统计数据失败: ' . $msg, 0, $e);
             }
         }
     }

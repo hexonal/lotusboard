@@ -46,7 +46,7 @@ class AuthController extends Controller
             }
         }
         if ((int)config('v2board.email_gmail_limit_enable', 0)) {
-            $prefix = explode('@', $request->input('email'))[0];
+            $prefix = explode('@', (string)$request->input('email', ''))[0];
             if (strpos($prefix, '.') !== false || strpos($prefix, '+') !== false) {
                 abort(500, __('Gmail alias is not supported'));
             }
@@ -160,7 +160,7 @@ class AuthController extends Controller
             $password,
             $user->password)
         ) {
-            if ((int)config('v2board.password_limit_enable')) {
+            if ((int)config('v2board.password_limit_enable', 1)) {
                 Cache::put(
                     CacheKey::get('PASSWORD_ERROR_LIMIT', $email),
                     (int)$passwordErrorCount + 1,
@@ -183,13 +183,15 @@ class AuthController extends Controller
     public function token2Login(Request $request)
     {
         if ($request->input('token')) {
-            $redirect = '/#/login?verify=' . $request->input('token') . '&redirect=' . ($request->input('redirect') ? $request->input('redirect') : 'dashboard');
+            $tokenParam = urlencode((string)$request->input('token'));
+            $redirectParam = urlencode((string)($request->input('redirect') ?: 'dashboard'));
+            $redirect = '/#/login?verify=' . $tokenParam . '&redirect=' . $redirectParam;
             if (config('v2board.app_url')) {
                 $location = config('v2board.app_url') . $redirect;
             } else {
                 $location = url($redirect);
             }
-            return redirect()->to($location)->send();
+            return redirect()->to($location);
         }
 
         if ($request->input('verify')) {

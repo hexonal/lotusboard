@@ -16,42 +16,270 @@ use App\Models\ServerAnytls;
 use App\Utils\CacheKey;
 use App\Utils\Helper;
 use Illuminate\Support\Facades\Cache;
+use Illuminate\Support\Facades\DB;
 
 class ServerService
 {
+    public const SENSITIVE_TLS_KEYS = [
+        'private_key',
+        'ech_key',
+        'mldsa65Seed',
+        'mldsa65_seed',
+    ];
+
+    public const SENSITIVE_ENCRYPTION_KEYS = [
+        'private_key',
+    ];
+
+    public const SERVER_CACHE_VERSION_KEY = 'SERVER_CONFIG_VERSION';
+
+    public static function getCacheVersion(): string
+    {
+        $ver = Cache::get(self::SERVER_CACHE_VERSION_KEY);
+        if (!is_string($ver) && !is_int($ver)) {
+            $ver = '1';
+            Cache::forever(self::SERVER_CACHE_VERSION_KEY, $ver);
+        }
+        return (string)$ver;
+    }
+
+    public static function invalidateServerCache(): void
+    {
+        try {
+            $ver = bin2hex(random_bytes(6));
+        } catch (\Throwable $e) {
+            $ver = (string)microtime(true);
+        }
+        Cache::forever(self::SERVER_CACHE_VERSION_KEY, $ver);
+    }
+
+    public static function stripSensitiveSettings(array $server): array
+    {
+        if (isset($server['tls_settings']) && is_array($server['tls_settings'])) {
+            $server['tls_settings'] = array_diff_key(
+                $server['tls_settings'],
+                array_flip(self::SENSITIVE_TLS_KEYS)
+            );
+        }
+        if (isset($server['encryption_settings']) && is_array($server['encryption_settings'])) {
+            $server['encryption_settings'] = array_diff_key(
+                $server['encryption_settings'],
+                array_flip(self::SENSITIVE_ENCRYPTION_KEYS)
+            );
+        }
+        return $server;
+    }
+
+    public static function isPortHoppingServer(array $server): bool
+    {
+        $type = $server['type'] ?? '';
+        if ($type === 'hysteria') {
+            return (int)($server['version'] ?? 1) === 2;
+        }
+        if ($type === 'v2node') {
+            return ($server['protocol'] ?? '') === 'hysteria2';
+        }
+        return false;
+    }
+
+    public static function normalizeServerPort(array $server): array
+    {
+        $rawPort = (string)($server['port'] ?? '');
+        $hasRange = strpos($rawPort, '-') !== false || strpos($rawPort, ',') !== false;
+        if ($hasRange) {
+            if (self::isPortHoppingServer($server)) {
+                $server['port'] = $rawPort;
+                $server['mport'] = $rawPort;
+            } else {
+                $firstSegment = explode(',', $rawPort)[0];
+                $server['port'] = strpos($firstSegment, '-') !== false
+                    ? (int)Helper::randomPort($firstSegment)
+                    : (int)$firstSegment;
+            }
+        } else {
+            $server['port'] = (int)$rawPort;
+        }
+        return $server;
+    }
+
+    private function batchGetCache(array $keys): array
+    {
+        $unique = array_values(array_unique(array_filter($keys, static function ($k) {
+            return is_string($k) && $k !== '';
+        })));
+        if (empty($unique)) {
+            return [];
+        }
+        $result = Cache::many($unique);
+        return is_array($result) ? $result : [];
+    }
+
+    private function loadVisibleWithParents(string $modelClass): array
+    {
+        $rows = $modelClass::where('show', 1)->orderBy('sort', 'ASC')->get()->keyBy('id');
+        $missingParentIds = [];
+        foreach ($rows as $v) {
+            $pid = $v['parent_id'] ?? null;
+            if ($pid && !isset($rows[$pid])) {
+                $missingParentIds[] = (int)$pid;
+            }
+        }
+        $parents = [];
+        if (!empty($missingParentIds)) {
+            $parentRows = $modelClass::whereIn('id', array_values(array_unique($missingParentIds)))
+                ->get(['id', 'created_at']);
+            foreach ($parentRows as $p) {
+                $parents[$p['id']] = $p;
+            }
+        }
+        return [$rows, $parents];
+    }
+
+    private function collectGroupServersRaw(int $groupId): array
+    {
+        $servers = [];
+
+        // Shadowsocks
+        [$rows, $parents] = $this->loadVisibleWithParents(ServerShadowsocks::class);
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($rows[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'shadowsocks';
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
+            }
+            if (($v['obfs'] ?? null) === 'http') {
+                $item['obfs'] = 'http';
+                $item['obfs-host'] = $v['obfs_settings']['host'] ?? '';
+                $item['obfs-path'] = $v['obfs_settings']['path'] ?? '/';
+            }
+            $item['_check_key'] = CacheKey::get('SERVER_SHADOWSOCKS_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // VMess
+        $rows = ServerVmess::where('show', 1)->orderBy('sort', 'ASC')->get();
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $targetId = $v['parent_id'] ?: $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'vmess';
+            $item['_check_key'] = CacheKey::get('SERVER_VMESS_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // Trojan
+        $rows = ServerTrojan::where('show', 1)->orderBy('sort', 'ASC')->get();
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $targetId = $v['parent_id'] ?: $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'trojan';
+            $item['_check_key'] = CacheKey::get('SERVER_TROJAN_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // TUIC
+        [$rows, $parents] = $this->loadVisibleWithParents(ServerTuic::class);
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($rows[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'tuic';
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
+            }
+            $item['_check_key'] = CacheKey::get('SERVER_TUIC_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // Hysteria
+        [$rows, $parents] = $this->loadVisibleWithParents(ServerHysteria::class);
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($rows[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'hysteria';
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
+            }
+            $item['server_key'] = Helper::getServerKey($item['created_at'], 16);
+            $item['_check_key'] = CacheKey::get('SERVER_HYSTERIA_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // VLESS
+        $rows = ServerVless::where('show', 1)->orderBy('sort', 'ASC')->get();
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $targetId = $v['parent_id'] ?: $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'vless';
+            $item = self::stripSensitiveSettings($item);
+            $item['_check_key'] = CacheKey::get('SERVER_VLESS_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // AnyTLS
+        [$rows, $parents] = $this->loadVisibleWithParents(ServerAnytls::class);
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($rows[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'anytls';
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
+            }
+            $item['_check_key'] = CacheKey::get('SERVER_ANYTLS_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        // v2node
+        [$rows, $parents] = $this->loadVisibleWithParents(ServerV2node::class);
+        foreach ($rows as $v) {
+            if (!in_array($groupId, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($rows[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $item = $v->toArray();
+            $item['type'] = 'v2node';
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
+            }
+            $item = self::stripSensitiveSettings($item);
+            $item['_check_key'] = CacheKey::get('SERVER_V2NODE_LAST_CHECK_AT', $targetId);
+            $servers[] = $item;
+        }
+
+        $tmp = array_column($servers, 'sort');
+        array_multisort($tmp, SORT_ASC, $servers);
+        return $servers;
+    }
+
     public function getAvailableVless(User $user): array
     {
         $servers = [];
-        $model = ServerVless::orderBy('sort', 'ASC');
-        $server = $model->get();
-        foreach ($server as $key => $v) {
-            if (!$v['show']) continue;
-            $server[$key]['type'] = 'vless';
-            if (!in_array($user->group_id, $server[$key]['group_id'])) continue;
-            if (strpos($server[$key]['port'], '-') !== false) {
-                $server[$key]['port'] = Helper::randomPort($server[$key]['port']);
-            }
-            if ($server[$key]['parent_id']) {
-                $server[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_VLESS_LAST_CHECK_AT', $server[$key]['parent_id']));
-            } else {
-                $server[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_VLESS_LAST_CHECK_AT', $server[$key]['id']));
-            }
-            if (isset($server[$key]['tls_settings'])) {
-                $server[$key]['tls_settings'] = array_diff_key(
-                    $server[$key]['tls_settings'],
-                    array_flip(array_filter(['private_key', 'ech_key'], function($k) use ($server, $key) {
-                        return isset($server[$key]['tls_settings'][$k]);
-                    }))
-                );
-            }
-            if (isset($server[$key]['encryption_settings'])) {
-                if (isset($server[$key]['encryption_settings']['private_key'])) {
-                    $server[$key]['encryption_settings'] = array_diff_key($server[$key]['encryption_settings'], array('private_key' => ''));
-                }
-            }
-            $servers[] = $server[$key]->toArray();
+        $rows = ServerVless::where('show', 1)->orderBy('sort', 'ASC')->get();
+        $cacheKeys = [];
+        foreach ($rows as $v) {
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $targetId = $v['parent_id'] ?: $v['id'];
+            $cacheKeys[$v['id']] = CacheKey::get('SERVER_VLESS_LAST_CHECK_AT', $targetId);
         }
-
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($rows as $v) {
+            if (!isset($cacheKeys[$v['id']])) continue;
+            $item = $v->toArray();
+            $item['type'] = 'vless';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$v['id']]] ?? null;
+            $item = self::stripSensitiveSettings($item);
+            $item = self::normalizeServerPort($item);
+            $servers[] = $item;
+        }
 
         return $servers;
     }
@@ -59,23 +287,22 @@ class ServerService
     public function getAvailableVmess(User $user): array
     {
         $servers = [];
-        $model = ServerVmess::orderBy('sort', 'ASC');
-        $vmess = $model->get();
-        foreach ($vmess as $key => $v) {
-            if (!$v['show']) continue;
-            $vmess[$key]['type'] = 'vmess';
-            if (!in_array($user->group_id, $vmess[$key]['group_id'])) continue;
-            if (strpos($vmess[$key]['port'], '-') !== false) {
-                $vmess[$key]['port'] = Helper::randomPort($vmess[$key]['port']);
-            }
-            if ($vmess[$key]['parent_id']) {
-                $vmess[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_VMESS_LAST_CHECK_AT', $vmess[$key]['parent_id']));
-            } else {
-                $vmess[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_VMESS_LAST_CHECK_AT', $vmess[$key]['id']));
-            }
-            $servers[] = $vmess[$key]->toArray();
+        $rows = ServerVmess::where('show', 1)->orderBy('sort', 'ASC')->get();
+        $cacheKeys = [];
+        foreach ($rows as $v) {
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $targetId = $v['parent_id'] ?: $v['id'];
+            $cacheKeys[$v['id']] = CacheKey::get('SERVER_VMESS_LAST_CHECK_AT', $targetId);
         }
-
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($rows as $v) {
+            if (!isset($cacheKeys[$v['id']])) continue;
+            $item = $v->toArray();
+            $item['type'] = 'vmess';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$v['id']]] ?? null;
+            $item = self::normalizeServerPort($item);
+            $servers[] = $item;
+        }
 
         return $servers;
     }
@@ -83,21 +310,21 @@ class ServerService
     public function getAvailableTrojan(User $user): array
     {
         $servers = [];
-        $model = ServerTrojan::orderBy('sort', 'ASC');
-        $trojan = $model->get();
-        foreach ($trojan as $key => $v) {
-            if (!$v['show']) continue;
-            $trojan[$key]['type'] = 'trojan';
-            if (!in_array($user->group_id, $trojan[$key]['group_id'])) continue;
-            if (strpos($trojan[$key]['port'], '-') !== false) {
-                $trojan[$key]['port'] = Helper::randomPort($trojan[$key]['port']);
-            }
-            if ($trojan[$key]['parent_id']) {
-                $trojan[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_TROJAN_LAST_CHECK_AT', $trojan[$key]['parent_id']));
-            } else {
-                $trojan[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_TROJAN_LAST_CHECK_AT', $trojan[$key]['id']));
-            }
-            $servers[] = $trojan[$key]->toArray();
+        $rows = ServerTrojan::where('show', 1)->orderBy('sort', 'ASC')->get();
+        $cacheKeys = [];
+        foreach ($rows as $v) {
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $targetId = $v['parent_id'] ?: $v['id'];
+            $cacheKeys[$v['id']] = CacheKey::get('SERVER_TROJAN_LAST_CHECK_AT', $targetId);
+        }
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($rows as $v) {
+            if (!isset($cacheKeys[$v['id']])) continue;
+            $item = $v->toArray();
+            $item['type'] = 'trojan';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$v['id']]] ?? null;
+            $item = self::normalizeServerPort($item);
+            $servers[] = $item;
         }
         return $servers;
     }
@@ -105,18 +332,26 @@ class ServerService
     public function getAvailableTuic(User $user)
     {
         $availableServers = [];
-        $model = ServerTuic::orderBy('sort', 'ASC');
-        $servers = $model->get()->keyBy('id');
+        [$servers, $parents] = $this->loadVisibleWithParents(ServerTuic::class);
+        $cacheKeys = [];
         foreach ($servers as $key => $v) {
-            if (!$v['show']) continue;
-            $servers[$key]['type'] = 'tuic';
-            $servers[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_TUIC_LAST_CHECK_AT', $v['id']));
-            if (!in_array($user->group_id, $v['group_id'])) continue;
-            if (isset($servers[$v['parent_id']])) {
-                $servers[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_TUIC_LAST_CHECK_AT', $v['parent_id']));
-                $servers[$key]['created_at'] = $servers[$v['parent_id']]['created_at'];
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($servers[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $cacheKeys[$key] = CacheKey::get('SERVER_TUIC_LAST_CHECK_AT', $targetId);
+        }
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($servers as $key => $v) {
+            if (!isset($cacheKeys[$key])) continue;
+            $parent = !empty($v['parent_id']) ? ($servers[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $item = $v->toArray();
+            $item['type'] = 'tuic';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$key]] ?? null;
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
             }
-            $availableServers[] = $servers[$key]->toArray();
+            $item = self::normalizeServerPort($item);
+            $availableServers[] = $item;
         }
         return $availableServers;
     }
@@ -124,22 +359,27 @@ class ServerService
     public function getAvailableHysteria(User $user)
     {
         $availableServers = [];
-        $model = ServerHysteria::orderBy('sort', 'ASC');
-        $servers = $model->get()->keyBy('id');
+        [$servers, $parents] = $this->loadVisibleWithParents(ServerHysteria::class);
+        $cacheKeys = [];
         foreach ($servers as $key => $v) {
-            if (!$v['show']) continue;
-            $servers[$key]['type'] = 'hysteria';
-            $servers[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_HYSTERIA_LAST_CHECK_AT', $v['id']));
-            if (!in_array($user->group_id, $v['group_id'])) continue;
-            if (strpos($v['port'], '-') !== false) {
-                $servers[$key]['port'] = Helper::randomPort($v['port']);
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($servers[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $cacheKeys[$key] = CacheKey::get('SERVER_HYSTERIA_LAST_CHECK_AT', $targetId);
+        }
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($servers as $key => $v) {
+            if (!isset($cacheKeys[$key])) continue;
+            $parent = !empty($v['parent_id']) ? ($servers[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $item = $v->toArray();
+            $item['type'] = 'hysteria';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$key]] ?? null;
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
             }
-            if (isset($servers[$v['parent_id']])) {
-                $servers[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_HYSTERIA_LAST_CHECK_AT', $v['parent_id']));
-                $servers[$key]['created_at'] = $servers[$v['parent_id']]['created_at'];
-            }
-            $servers[$key]['server_key'] = Helper::getServerKey($servers[$key]['created_at'], 16);
-            $availableServers[] = $servers[$key]->toArray();
+            $item['server_key'] = Helper::getServerKey($item['created_at'], 16);
+            $item = self::normalizeServerPort($item);
+            $availableServers[] = $item;
         }
         return $availableServers;
     }
@@ -147,26 +387,31 @@ class ServerService
     public function getAvailableShadowsocks(User $user)
     {
         $servers = [];
-        $model = ServerShadowsocks::orderBy('sort', 'ASC');
-        $shadowsocks = $model->get()->keyBy('id');
+        [$shadowsocks, $parents] = $this->loadVisibleWithParents(ServerShadowsocks::class);
+        $cacheKeys = [];
         foreach ($shadowsocks as $key => $v) {
-            if (!$v['show']) continue;
-            $shadowsocks[$key]['type'] = 'shadowsocks';
-            $shadowsocks[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_SHADOWSOCKS_LAST_CHECK_AT', $v['id']));
-            if (!in_array($user->group_id, $v['group_id'])) continue;
-            if (strpos($v['port'], '-') !== false) {
-                $shadowsocks[$key]['port'] = Helper::randomPort($v['port']);
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($shadowsocks[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $cacheKeys[$key] = CacheKey::get('SERVER_SHADOWSOCKS_LAST_CHECK_AT', $targetId);
+        }
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($shadowsocks as $key => $v) {
+            if (!isset($cacheKeys[$key])) continue;
+            $parent = !empty($v['parent_id']) ? ($shadowsocks[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $item = $v->toArray();
+            $item['type'] = 'shadowsocks';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$key]] ?? null;
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
             }
-            if (isset($shadowsocks[$v['parent_id']])) {
-                $shadowsocks[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_SHADOWSOCKS_LAST_CHECK_AT', $v['parent_id']));
-                $shadowsocks[$key]['created_at'] = $shadowsocks[$v['parent_id']]['created_at'];
+            if (($v['obfs'] ?? null) === 'http') {
+                $item['obfs'] = 'http';
+                $item['obfs-host'] = $v['obfs_settings']['host'] ?? '';
+                $item['obfs-path'] = $v['obfs_settings']['path'] ?? '/';
             }
-            if ($v['obfs'] === 'http') {
-                $shadowsocks[$key]['obfs'] = 'http';
-                $shadowsocks[$key]['obfs-host'] = $v['obfs_settings']['host'];
-                $shadowsocks[$key]['obfs-path'] = $v['obfs_settings']['path'];
-            }
-            $servers[] = $shadowsocks[$key]->toArray();
+            $item = self::normalizeServerPort($item);
+            $servers[] = $item;
         }
         return $servers;
     }
@@ -174,21 +419,26 @@ class ServerService
     public function getAvailableAnyTLS(User $user)
     {
         $servers = [];
-        $model = ServerAnytls::orderBy('sort', 'ASC');
-        $anytls = $model->get()->keyBy('id');
+        [$anytls, $parents] = $this->loadVisibleWithParents(ServerAnytls::class);
+        $cacheKeys = [];
         foreach ($anytls as $key => $v) {
-            if (!$v['show']) continue;
-            $anytls[$key]['type'] = 'anytls';
-            $anytls[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_ANYTLS_LAST_CHECK_AT', $v['id']));
-            if (!in_array($user->group_id, $v['group_id'])) continue;
-            if (strpos($v['port'], '-') !== false) {
-                $anytls[$key]['port'] = Helper::randomPort($v['port']);
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($anytls[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $cacheKeys[$key] = CacheKey::get('SERVER_ANYTLS_LAST_CHECK_AT', $targetId);
+        }
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($anytls as $key => $v) {
+            if (!isset($cacheKeys[$key])) continue;
+            $parent = !empty($v['parent_id']) ? ($anytls[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $item = $v->toArray();
+            $item['type'] = 'anytls';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$key]] ?? null;
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
             }
-            if (isset($anytls[$v['parent_id']])) {
-                $anytls[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_ANYTLS_LAST_CHECK_AT', $v['parent_id']));
-                $anytls[$key]['created_at'] = $anytls[$v['parent_id']]['created_at'];
-            }
-            $servers[] = $anytls[$key]->toArray();
+            $item = self::normalizeServerPort($item);
+            $servers[] = $item;
         }
         return $servers;
     }
@@ -196,56 +446,67 @@ class ServerService
     public function getAvailableV2node(User $user)
     {
         $servers = [];
-        $model = ServerV2node::orderBy('sort', 'ASC');
-        $v2node = $model->get()->keyBy('id');
+        [$v2node, $parents] = $this->loadVisibleWithParents(ServerV2node::class);
+        $cacheKeys = [];
         foreach ($v2node as $key => $v) {
-            if (!$v['show']) continue;
-            $v2node[$key]['type'] = 'v2node';
-            $v2node[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_V2NODE_LAST_CHECK_AT', $v['id']));
-            if (!in_array($user->group_id, $v['group_id'])) continue;
-            if (isset($v2node[$v['parent_id']])) {
-                $v2node[$key]['last_check_at'] = Cache::get(CacheKey::get('SERVER_V2NODE_LAST_CHECK_AT', $v['parent_id']));
-                $v2node[$key]['created_at'] = $v2node[$v['parent_id']]['created_at'];
+            if (!in_array($user->group_id, (array)$v['group_id'])) continue;
+            $parent = !empty($v['parent_id']) ? ($v2node[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $targetId = $parent ? $v['parent_id'] : $v['id'];
+            $cacheKeys[$key] = CacheKey::get('SERVER_V2NODE_LAST_CHECK_AT', $targetId);
+        }
+        $cachedChecks = $this->batchGetCache(array_values($cacheKeys));
+        foreach ($v2node as $key => $v) {
+            if (!isset($cacheKeys[$key])) continue;
+            $parent = !empty($v['parent_id']) ? ($v2node[$v['parent_id']] ?? ($parents[$v['parent_id']] ?? null)) : null;
+            $item = $v->toArray();
+            $item['type'] = 'v2node';
+            $item['last_check_at'] = $cachedChecks[$cacheKeys[$key]] ?? null;
+            if ($parent) {
+                $item['created_at'] = $parent['created_at'];
             }
-            if (isset($v2node[$key]['tls_settings'])) {
-                $v2node[$key]['tls_settings'] = array_diff_key(
-                    $v2node[$key]['tls_settings'],
-                    array_flip(array_filter(['private_key', 'ech_key'], function($k) use ($v2node, $key) {
-                        return isset($v2node[$key]['tls_settings'][$k]);
-                    }))
-                );
-            }
-            if (isset($v2node[$key]['encryption_settings'])) {
-                if (isset($v2node[$key]['encryption_settings']['private_key'])) {
-                    $v2node[$key]['encryption_settings'] = array_diff_key($v2node[$key]['encryption_settings'], array('private_key' => ''));
-                }
-            }
-            $servers[] = $v2node[$key]->toArray();
+            $item = self::stripSensitiveSettings($item);
+            $item = self::normalizeServerPort($item);
+            $servers[] = $item;
         }
         return $servers;
     }
 
     public function getAvailableServers(User $user)
     {
-        $servers = array_merge(
-            $this->getAvailableShadowsocks($user),
-            $this->getAvailableVmess($user),
-            $this->getAvailableTrojan($user),
-            $this->getAvailableTuic($user),
-            $this->getAvailableHysteria($user),
-            $this->getAvailableVless($user),
-            $this->getAvailableAnyTLS($user),
-            $this->getAvailableV2node($user)
-        );
-        $tmp = array_column($servers, 'sort');
-        array_multisort($tmp, SORT_ASC, $servers);
-        return array_map(function ($server) {
-            if (strpos($server['port'], '-')) {
-                $server['mport'] = (string)$server['port'];
-            } else {
-                $server['port'] = (int)$server['port'];
+        if ($user->group_id === null || $user->group_id === '') {
+            return [];
+        }
+        $groupId = (int)$user->group_id;
+        $ttl = (int)config('v2board.server_available_cache_ttl', 30);
+        if ($ttl > 0) {
+            $cacheKey = 'SERVER_AVAILABLE_V' . self::getCacheVersion() . '_G' . $groupId;
+            $servers = Cache::remember($cacheKey, $ttl, function () use ($groupId) {
+                return $this->collectGroupServersRaw($groupId);
+            });
+        } else {
+            $servers = $this->collectGroupServersRaw($groupId);
+        }
+
+        if (empty($servers)) {
+            return [];
+        }
+
+        // Single batched Cache::many across all 8 protocol types
+        $checkKeys = [];
+        foreach ($servers as $s) {
+            if (!empty($s['_check_key'])) {
+                $checkKeys[] = $s['_check_key'];
             }
-            $server['is_online'] = (time() - 300 > $server['last_check_at']) ? 0 : 1;
+        }
+        $cachedChecks = $this->batchGetCache($checkKeys);
+        $now = time();
+
+        return array_map(function ($server) use ($cachedChecks, $now) {
+            $checkKey = $server['_check_key'] ?? '';
+            unset($server['_check_key']);
+            $server['last_check_at'] = $checkKey !== '' ? ($cachedChecks[$checkKey] ?? null) : null;
+            $server = self::normalizeServerPort($server);
+            $server['is_online'] = ($now - 300 > (int)($server['last_check_at'] ?? 0)) ? 0 : 1;
             $server['cache_key'] = "{$server['type']}-{$server['id']}-{$server['updated_at']}-{$server['is_online']}";
             return $server;
         }, $servers);
@@ -267,6 +528,43 @@ class ServerService
                 'device_limit'
             ])
             ->get();
+    }
+
+    /**
+     * Lightweight query for high-frequency node user pulls (avoids Eloquent hydration overhead).
+     */
+    public function getAvailableUsersForNode($groupId): array
+    {
+        $groupIds = array_values(array_unique(array_map('intval', (array)$groupId)));
+        if (empty($groupIds)) {
+            return [];
+        }
+        $rows = DB::table('v2_user')
+            ->whereIn('group_id', $groupIds)
+            ->whereRaw('u + d < transfer_enable')
+            ->where(function ($query) {
+                $query->where('expired_at', '>=', time())
+                    ->orWhereNull('expired_at');
+            })
+            ->where('banned', 0)
+            ->select(['id', 'uuid', 'speed_limit', 'device_limit'])
+            ->get();
+
+        $users = [];
+        foreach ($rows as $row) {
+            $entry = [
+                'id' => (int)$row->id,
+                'uuid' => (string)$row->uuid,
+            ];
+            if ($row->speed_limit !== null) {
+                $entry['speed_limit'] = (int)$row->speed_limit;
+            }
+            if ($row->device_limit !== null) {
+                $entry['device_limit'] = (int)$row->device_limit;
+            }
+            $users[] = $entry;
+        }
+        return $users;
     }
 
     public function log(int $userId, int $serverId, int $u, int $d, float $rate, string $method)
@@ -398,7 +696,7 @@ class ServerService
             $apiHostArg = escapeshellarg((string) $apiHost);
             $apiKeyArg = escapeshellarg((string) $apiKey);
             $servers[$k]['install_command'] = sprintf(
-                'wget -N https://raw.githubusercontent.com/wyx2685/v2node/master/script/install.sh && bash install.sh --api-host %s --node-id %d --api-key %s',
+                'wget -N https://raw.githubusercontent.com/hexonal/v2node/main/script/install.sh && bash install.sh --api-host %s --node-id %d --api-key %s',
                 $apiHostArg,
                 $nodeId,
                 $apiKeyArg
@@ -409,14 +707,31 @@ class ServerService
 
     private function mergeData(&$servers)
     {
+        $keys = [];
+        $keyMap = [];
         foreach ($servers as $k => $v) {
             $serverType = strtoupper($v['type']);
-            $servers[$k]['online'] = Cache::get(CacheKey::get("SERVER_{$serverType}_ONLINE_USER", $v['parent_id'] ?? $v['id']));
-            $servers[$k]['last_check_at'] = Cache::get(CacheKey::get("SERVER_{$serverType}_LAST_CHECK_AT", $v['parent_id'] ?? $v['id']));
-            $servers[$k]['last_push_at'] = Cache::get(CacheKey::get("SERVER_{$serverType}_LAST_PUSH_AT", $v['parent_id'] ?? $v['id']));
-            if ((time() - 300) >= $servers[$k]['last_check_at']) {
+            $targetId = $v['parent_id'] ?? $v['id'];
+            $onlineKey = CacheKey::get("SERVER_{$serverType}_ONLINE_USER", $targetId);
+            $checkKey = CacheKey::get("SERVER_{$serverType}_LAST_CHECK_AT", $targetId);
+            $pushKey = CacheKey::get("SERVER_{$serverType}_LAST_PUSH_AT", $targetId);
+            $keyMap[$k] = [$onlineKey, $checkKey, $pushKey];
+            $keys[] = $onlineKey;
+            $keys[] = $checkKey;
+            $keys[] = $pushKey;
+        }
+        $cached = $this->batchGetCache($keys);
+        $now = time();
+        foreach ($servers as $k => $v) {
+            [$onlineKey, $checkKey, $pushKey] = $keyMap[$k];
+            $servers[$k]['online'] = $cached[$onlineKey] ?? null;
+            $servers[$k]['last_check_at'] = $cached[$checkKey] ?? null;
+            $servers[$k]['last_push_at'] = $cached[$pushKey] ?? null;
+            $lastCheckAt = (int)($servers[$k]['last_check_at'] ?? 0);
+            $lastPushAt = (int)($servers[$k]['last_push_at'] ?? 0);
+            if (($now - 300) >= $lastCheckAt) {
                 $servers[$k]['available_status'] = 0;
-            } else if ((time() - 300) >= $servers[$k]['last_push_at']) {
+            } else if (($now - 300) >= $lastPushAt) {
                 $servers[$k]['available_status'] = 1;
             } else {
                 $servers[$k]['available_status'] = 2;
@@ -459,25 +774,33 @@ class ServerService
 
     public function getServer($serverId, $serverType)
     {
-        switch ($serverType) {
-            case 'v2node':
-                return ServerV2node::find($serverId);
-            case 'vmess':
-                return ServerVmess::find($serverId);
-            case 'shadowsocks':
-                return ServerShadowsocks::find($serverId);
-            case 'trojan':
-                return ServerTrojan::find($serverId);
-            case 'tuic':
-                return ServerTuic::find($serverId);
-            case 'hysteria':
-                return ServerHysteria::find($serverId);
-            case 'vless':
-                return ServerVless::find($serverId);
-            case 'anytls':
-                return ServerAnytls::find($serverId);
-            default:
-                return false;
+        $modelMap = [
+            'v2node' => ServerV2node::class,
+            'vmess' => ServerVmess::class,
+            'shadowsocks' => ServerShadowsocks::class,
+            'trojan' => ServerTrojan::class,
+            'tuic' => ServerTuic::class,
+            'hysteria' => ServerHysteria::class,
+            'vless' => ServerVless::class,
+            'anytls' => ServerAnytls::class,
+        ];
+        if (!isset($modelMap[$serverType])) {
+            return false;
         }
+        $modelClass = $modelMap[$serverType];
+        $ttl = (int)config('v2board.server_node_cache_ttl', 20);
+        if ($ttl <= 0) {
+            return $modelClass::find($serverId);
+        }
+        $cacheKey = 'SERVER_NODE_V' . self::getCacheVersion() . '_' . $serverType . '_' . (string)$serverId;
+        $cached = Cache::get($cacheKey);
+        if ($cached !== null) {
+            return $cached;
+        }
+        $node = $modelClass::find($serverId);
+        if ($node) {
+            Cache::put($cacheKey, $node, $ttl);
+        }
+        return $node;
     }
 }

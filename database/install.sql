@@ -268,7 +268,7 @@ CREATE TABLE `v2_server_hysteria` (
                                       `name` varchar(255) NOT NULL,
                                       `parent_id` int(11) DEFAULT NULL,
                                       `host` varchar(255) NOT NULL,
-                                      `port` varchar(11) NOT NULL,
+                                      `port` varchar(64) NOT NULL,
                                       `server_port` int(11) NOT NULL,
                                       `tags` varchar(255) DEFAULT NULL,
                                       `rate` varchar(11) NOT NULL,
@@ -276,6 +276,7 @@ CREATE TABLE `v2_server_hysteria` (
                                       `sort` int(11) DEFAULT NULL,
                                       `up_mbps` int(11) NOT NULL,
                                       `down_mbps` int(11) NOT NULL,
+                                      `ignore_client_bandwidth` tinyint(1) NOT NULL DEFAULT '0',
                                       `obfs` varchar(64) DEFAULT NULL,
                                       `obfs_password` varchar(255) DEFAULT NULL,
                                       `server_name` varchar(64) DEFAULT NULL,
@@ -430,7 +431,7 @@ CREATE TABLE `v2_server_v2node` (
                                     `parent_id` int(11) DEFAULT NULL,
                                     `host` varchar(255) NOT NULL,
                                     `listen_ip` varchar(255) NOT NULL DEFAULT '0.0.0.0',
-                                    `port` varchar(11) NOT NULL,
+                                    `port` varchar(64) NOT NULL,
                                     `server_port` int(11) NOT NULL,
                                     `tags` varchar(255) DEFAULT NULL,
                                     `rate` varchar(11) NOT NULL,
@@ -440,10 +441,12 @@ CREATE TABLE `v2_server_v2node` (
                                     `tls` tinyint(1) NOT NULL COMMENT 'tls类型',
                                     `tls_settings` text COMMENT 'tls配置',
                                     `flow` varchar(64) DEFAULT NULL COMMENT 'vless流控',
-                                    `network` varchar(11) NOT NULL COMMENT '传输类型',
+                                    `network` varchar(32) NOT NULL COMMENT '传输类型',
                                     `network_settings` text COMMENT '传输配置',
                                     `encryption` varchar(64) DEFAULT NULL COMMENT 'vless加密',
                                     `encryption_settings` text COMMENT 'vless加密配置',
+                                    `finalmask_tcp` varchar(32) DEFAULT NULL COMMENT 'TCP层finalmask类型(如xmc)',
+                                    `finalmask_tcp_settings` text COMMENT 'finalmask配置(如xmc的hostname/usernames/password)',
                                     `disable_sni` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'tuic禁用sni',
                                     `udp_relay_mode` varchar(64) DEFAULT NULL COMMENT 'tuic udp中继模式',
                                     `zero_rtt_handshake` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'tuic 0rtt握手',
@@ -451,6 +454,7 @@ CREATE TABLE `v2_server_v2node` (
                                     `cipher` varchar(64) DEFAULT NULL COMMENT 'shadowsocks加密方式',
                                     `up_mbps` int(11) NOT NULL COMMENT 'hysteria上行带宽',
                                     `down_mbps` int(11) NOT NULL COMMENT 'hysteria下行带宽',
+                                    `ignore_client_bandwidth` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'hysteria2忽略客户端带宽(force-brutal)',
                                     `obfs` varchar(64) DEFAULT NULL COMMENT 'hysteria1混淆密码/hysteria2混淆类型',
                                     `obfs_password` varchar(255) DEFAULT NULL COMMENT 'hysteria2混淆密码',
                                     `padding_scheme` text COMMENT 'anytls填充配置',
@@ -581,7 +585,9 @@ CREATE TABLE `v2_user` (
                            `updated_at` int(11) NOT NULL,
                            PRIMARY KEY (`id`),
                            UNIQUE KEY `email` (`email`),
-                           UNIQUE KEY `token` (`token`)
+                           UNIQUE KEY `token` (`token`),
+                           KEY `idx_group_banned_expired` (`group_id`, `banned`, `expired_at`),
+                           KEY `idx_device_banned` (`device_limit`, `banned`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8;
 
 

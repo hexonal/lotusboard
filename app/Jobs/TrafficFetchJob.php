@@ -2,20 +2,17 @@
 
 namespace App\Jobs;
 
-use App\Models\User;
-use App\Services\MailService;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\Redis;
 
 class TrafficFetchJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
-    protected $u;
-    protected $d;
-    protected $userId;
+    protected $data;
     protected $server;
     protected $protocol;
 
@@ -27,31 +24,46 @@ class TrafficFetchJob implements ShouldQueue
      *
      * @return void
      */
-    public function __construct($u, $d, $userId, array $server, $protocol)
+    public function __construct(array $data, array $server, $protocol)
     {
         $this->onQueue('traffic_fetch');
-        $this->u = $u;
-        $this->d = $d;
-        $this->userId = $userId;
+        $this->data = $data;
         $this->server = $server;
         $this->protocol = $protocol;
     }
 
     /**
-     * Execute the job.
+     * Execute the job using a single Redis pipeline round-trip.
      *
      * @return void
      */
     public function handle()
     {
-        $user = User::lockForUpdate()->find($this->userId);
-        if (!$user) return;
-
-        $user->t = time();
-        $user->u = $user->u + ($this->u * $this->server['rate']);
-        $user->d = $user->d + ($this->d * $this->server['rate']);
-        if (!$user->save()) {
-            info("流量更新失败\n未记录用户ID:{$this->userId}\n未记录上行:{$user->u}\n未记录下行:{$user->d}");
+        $rate = (float)($this->server['rate'] ?? 1);
+        $updates = [];
+        foreach ($this->data as $userId => $traffic) {
+            if (!is_numeric($userId) || !is_array($traffic) || count($traffic) < 2) {
+                continue;
+            }
+            $u = (int)round(((float)$traffic[0]) * $rate);
+            $d = (int)round(((float)$traffic[1]) * $rate);
+            if ($u > 0 || $d > 0) {
+                $updates[(int)$userId] = [$u, $d];
+            }
         }
+        if (empty($updates)) {
+            return;
+        }
+
+        Redis::pipeline(function ($pipe) use ($updates) {
+            foreach ($updates as $uid => [$u, $d]) {
+                if ($u > 0) {
+                    $pipe->hincrby('v2board_upload_traffic', $uid, $u);
+                }
+                if ($d > 0) {
+                    $pipe->hincrby('v2board_download_traffic', $uid, $d);
+                }
+            }
+        });
     }
 }

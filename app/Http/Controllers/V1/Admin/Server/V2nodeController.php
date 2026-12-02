@@ -10,6 +10,15 @@ use App\Utils\Helper;
 
 class V2nodeController extends Controller
 {
+    public const ALLOWED_SHADOWSOCKS_CIPHERS = [
+        'aes-128-gcm',
+        'aes-192-gcm',
+        'aes-256-gcm',
+        'chacha20-ietf-poly1305',
+        '2022-blake3-aes-128-gcm',
+        '2022-blake3-aes-256-gcm',
+    ];
+
     public function save(Request $request)
     {
         $params = $request->validate([
@@ -27,6 +36,17 @@ class V2nodeController extends Controller
             'flow' => 'nullable|in:xtls-rprx-vision',
             'network' => 'required|in:tcp,ws,grpc,http,httpupgrade,xhttp',
             'network_settings' => 'nullable|array',
+            'trusted_x_forwarded_for' => 'nullable',
+            'quic_params' => 'nullable|array',
+            'bbr_profile' => 'nullable|in:conservative,standard,aggressive',
+            'session_resumption' => 'nullable|boolean',
+            'hop_interval' => 'nullable|integer|min:5',
+            'cwnd' => 'nullable|integer|min:1',
+            'tfo' => 'nullable|boolean',
+            'udp_over_tcp' => 'nullable|boolean',
+            'min_idle_session' => 'nullable|integer|min:0',
+            'idle_session_timeout' => 'nullable|integer|min:5',
+            'idle_session_check_interval' => 'nullable|integer|min:5',
             'encryption' => 'nullable',
             'encryption_settings' => 'nullable|array',
             'finalmask_tcp' => 'nullable|in:xmc',
@@ -38,6 +58,7 @@ class V2nodeController extends Controller
             'cipher' => 'nullable',
             'up_mbps' => 'nullable|numeric',
             'down_mbps' => 'nullable|numeric',
+            'ignore_client_bandwidth' => 'nullable|boolean',
             'obfs' => 'nullable',
             'obfs_password' => 'nullable',
             'padding_scheme' => 'nullable',
@@ -46,10 +67,13 @@ class V2nodeController extends Controller
             'show' => 'nullable|in:0,1',
             'sort' => 'nullable'
         ]);
-        if ($params['protocol'] == 'anytls' && $params['tls'] === 0) {
+        if ($params['network'] === 'http' && $params['protocol'] !== 'shadowsocks') {
+            abort(422, '仅 shadowsocks 协议支持 network=http');
+        }
+        if ($params['protocol'] === 'anytls' && (int)$params['tls'] === 0) {
             $params['tls'] = 1;
         }
-        if (in_array($params['protocol'], ['hysteria2', 'trojan', 'tuic'])) {
+        if (in_array($params['protocol'], ['hysteria2', 'trojan', 'tuic'], true)) {
             $params['tls'] = 1;
         }
         if (isset($params['tls']) && (int)$params['tls'] === 2) {
@@ -68,6 +92,15 @@ class V2nodeController extends Controller
                 $params['tls_settings']['server_port'] = "443";
             }
         }
+        $topLevelSessionResumption = array_key_exists('session_resumption', $params) ? $params['session_resumption'] : null;
+        unset($params['session_resumption']);
+        if ($topLevelSessionResumption !== null) {
+            $params['tls_settings'] = is_array($params['tls_settings'] ?? null) ? $params['tls_settings'] : [];
+            $params['tls_settings']['session_resumption'] = filter_var($topLevelSessionResumption, FILTER_VALIDATE_BOOLEAN);
+        }
+        if (isset($params['tls_settings']) && is_array($params['tls_settings'])) {
+            $params['tls_settings'] = self::normalizeTlsSettings($params['tls_settings']);
+        }
         if (isset($params['tls_settings']) && !empty($params['tls_settings']['ech']) && $params['tls_settings']['ech'] === 'custom') {
             if (empty($params['tls_settings']['ech_server_name'])) {
                 $params['tls_settings']['ech'] = '';
@@ -84,14 +117,50 @@ class V2nodeController extends Controller
                 }
             }
         }
-        if (isset($params['network_settings'])) {
-            $ns = $params['network_settings'];
+        $topLevelTrustedXff = $params['trusted_x_forwarded_for'] ?? null;
+        $topLevelQuicParams = is_array($params['quic_params'] ?? null) ? $params['quic_params'] : null;
+        $topLevelBbrProfile = $params['bbr_profile'] ?? null;
+        $topLevelNetKnobs = [];
+        foreach (['hop_interval', 'cwnd', 'tfo', 'udp_over_tcp', 'min_idle_session', 'idle_session_timeout', 'idle_session_check_interval'] as $knob) {
+            if (array_key_exists($knob, $params) && $params[$knob] !== null && $params[$knob] !== '') {
+                $topLevelNetKnobs[$knob] = in_array($knob, ['tfo', 'udp_over_tcp'], true)
+                    ? filter_var($params[$knob], FILTER_VALIDATE_BOOLEAN)
+                    : (int)$params[$knob];
+            }
+            unset($params[$knob]);
+        }
+        unset($params['trusted_x_forwarded_for'], $params['quic_params'], $params['bbr_profile']);
+        if (isset($params['network_settings']) || $topLevelTrustedXff !== null || $topLevelQuicParams !== null || $topLevelBbrProfile !== null || !empty($topLevelNetKnobs)) {
+            $ns = is_array($params['network_settings'] ?? null) ? $params['network_settings'] : [];
             if (isset($ns['acceptProxyProtocol'])) {
                 $ns['acceptProxyProtocol'] = filter_var($ns['acceptProxyProtocol'], FILTER_VALIDATE_BOOLEAN);
             }
+            $rawTrustedXff = $topLevelTrustedXff
+                ?? ($ns['trusted_x_forwarded_for'] ?? ($ns['trustedXForwardedFor'] ?? null));
+            unset($ns['trustedXForwardedFor']);
+            if ($rawTrustedXff !== null) {
+                $normalizedXff = self::normalizeStringList($rawTrustedXff);
+                if (!empty($normalizedXff)) {
+                    $ns['trusted_x_forwarded_for'] = $normalizedXff;
+                } else {
+                    unset($ns['trusted_x_forwarded_for']);
+                }
+            }
+            foreach ($topLevelNetKnobs as $k => $v) {
+                $ns[$k] = $v;
+            }
+            $mergedQuic = \App\Protocols\Support\ServerNormalizer::quicParams([
+                'network_settings' => $ns,
+                'quic_params' => $topLevelQuicParams ?? [],
+                'bbr_profile' => $topLevelBbrProfile,
+            ]);
+            unset($ns['quicParams']);
+            if (!empty($mergedQuic)) {
+                $ns['quic_params'] = $mergedQuic;
+            }
             $params['network_settings'] = $ns;
         }
-        if ($params['network'] != 'tcp' && isset($params['encryption']) && $params['encryption'] != 'mlkem768x25519plus') {
+        if ($params['network'] !== 'tcp' && (($params['encryption'] ?? '') !== 'mlkem768x25519plus')) {
             $params['flow'] = null;
         }
         if ($params['network'] == 'xhttp' && isset($params['network_settings'])) {
@@ -185,6 +254,11 @@ class V2nodeController extends Controller
         if (!isset($params['down_mbps'])) {
             $params['down_mbps'] = 0;
         }
+        if ($request->has('ignore_client_bandwidth')) {
+            $params['ignore_client_bandwidth'] = filter_var($params['ignore_client_bandwidth'], FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
+        } else {
+            unset($params['ignore_client_bandwidth']);
+        }
 
         $isEdit = (bool)$request->input('id');
         $existing = $isEdit ? ServerV2node::find($request->input('id')) : null;
@@ -203,8 +277,12 @@ class V2nodeController extends Controller
             }
         }
 
-        if ($params['protocol'] == 'shadowsocks' && !isset($params['cipher'])) {
-            $params['cipher'] = 'aes-128-gcm';
+        if ($params['protocol'] === 'shadowsocks') {
+            if (empty($params['cipher'])) {
+                $params['cipher'] = 'aes-128-gcm';
+            } elseif (!in_array($params['cipher'], self::ALLOWED_SHADOWSOCKS_CIPHERS, true)) {
+                abort(422, '不支持的 Shadowsocks 加密方式（多用户 SS-2022 仅支持 2022-blake3-aes-128-gcm / 2022-blake3-aes-256-gcm）');
+            }
         }
 
         if ($isEdit) {
@@ -278,5 +356,76 @@ class V2nodeController extends Controller
         return response([
             'data' => true
         ]);
+    }
+
+    public static function normalizeTlsSettings(array $tlsSettings): array
+    {
+        foreach (['server_names', 'short_ids', 'alpn'] as $listKey) {
+            if (array_key_exists($listKey, $tlsSettings)) {
+                $list = self::normalizeStringList($tlsSettings[$listKey]);
+                if (!empty($list)) {
+                    $tlsSettings[$listKey] = $list;
+                } else {
+                    unset($tlsSettings[$listKey]);
+                }
+            }
+        }
+
+        if (array_key_exists('reject_unknown_sni', $tlsSettings) && $tlsSettings['reject_unknown_sni'] !== null) {
+            $tlsSettings['reject_unknown_sni'] = filter_var($tlsSettings['reject_unknown_sni'], FILTER_VALIDATE_BOOLEAN);
+        }
+
+        foreach (['session_resumption', 'sessionResumption', 'enableSessionResumption'] as $srKey) {
+            if (array_key_exists($srKey, $tlsSettings) && $tlsSettings[$srKey] !== null && $tlsSettings[$srKey] !== '') {
+                $val = filter_var($tlsSettings[$srKey], FILTER_VALIDATE_BOOLEAN);
+                unset($tlsSettings['sessionResumption'], $tlsSettings['enableSessionResumption']);
+                $tlsSettings['session_resumption'] = $val;
+                break;
+            }
+        }
+
+        foreach (['xver', 'max_time_diff'] as $intKey) {
+            if (array_key_exists($intKey, $tlsSettings) && $tlsSettings[$intKey] !== '' && $tlsSettings[$intKey] !== null) {
+                $tlsSettings[$intKey] = (int)$tlsSettings[$intKey];
+            }
+        }
+
+        foreach (['mldsa65Seed', 'mldsa65_seed', 'mldsa65Verify', 'mldsa65_verify', 'spider_x', 'spx', 'min_client_ver', 'max_client_ver', 'min_version'] as $strKey) {
+            if (array_key_exists($strKey, $tlsSettings) && is_string($tlsSettings[$strKey])) {
+                $trimmed = trim($tlsSettings[$strKey]);
+                if ($trimmed === '') {
+                    unset($tlsSettings[$strKey]);
+                } else {
+                    $tlsSettings[$strKey] = $trimmed;
+                }
+            }
+        }
+
+        return $tlsSettings;
+    }
+
+    /**
+     * @param mixed $value
+     * @return string[]
+     */
+    public static function normalizeStringList($value): array
+    {
+        if (is_string($value)) {
+            $value = preg_split('/[\s,]+/', $value) ?: [];
+        }
+        if (!is_array($value)) {
+            return [];
+        }
+        $result = [];
+        foreach ($value as $item) {
+            if (!is_scalar($item)) {
+                continue;
+            }
+            $trimmed = trim((string)$item);
+            if ($trimmed !== '') {
+                $result[] = $trimmed;
+            }
+        }
+        return array_values(array_unique($result));
     }
 }

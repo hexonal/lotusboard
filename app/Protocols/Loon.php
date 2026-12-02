@@ -2,7 +2,7 @@
 
 namespace App\Protocols;
 
-use App\Utils\Helper;
+use App\Protocols\Support\ServerNormalizer;
 
 class Loon
 {
@@ -16,270 +16,413 @@ class Loon
         $this->servers = $servers;
     }
 
+    public static function isSupported(array $server): bool
+    {
+        $server = ServerNormalizer::normalize($server);
+        if (ServerNormalizer::isXmc($server)) {
+            return false;
+        }
+        $type = $server['type'] ?? '';
+        $network = $server['network'] ?? 'tcp';
+
+        if ($network === 'httpupgrade') {
+            return false;
+        }
+        if ($type === 'hysteria' && (int)($server['version'] ?? 2) !== 2) {
+            return false;
+        }
+        if ($type === 'anytls' && ServerNormalizer::isReality($server)) {
+            return false;
+        }
+        if ($type === 'trojan' && ServerNormalizer::isReality($server)) {
+            return false;
+        }
+        if (ServerNormalizer::isReality($server) && ServerNormalizer::hasMldsa65Verify($server)) {
+            return false;
+        }
+
+        switch ($type) {
+            case 'shadowsocks':
+                return true;
+            case 'vmess':
+                return in_array($network, ['', 'tcp', 'ws'], true);
+            case 'vless':
+            case 'trojan':
+                return in_array($network, ['', 'tcp', 'raw', 'ws', 'grpc', 'xhttp'], true);
+            case 'hysteria':
+            case 'hysteria2':
+            case 'tuic':
+            case 'anytls':
+                return true;
+            default:
+                return false;
+        }
+    }
+
     public function handle()
     {
         $servers = $this->servers;
         $user = $this->user;
-
+        $appName = config('v2board.app_name', 'V2Board');
         $uri = '';
-        header("Subscription-Userinfo: upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}");
 
-        foreach ($servers as $item) {
-            if (($item['type'] ?? null) === 'v2node' && isset($item['protocol'])) {
-                $item['type'] = $item['protocol'];
+        foreach ($servers as $rawItem) {
+            $item = ServerNormalizer::normalize($rawItem);
+            if (!self::isSupported($item)) {
+                continue;
             }
-            if ($item['type'] === 'shadowsocks') {
-                $uri .= self::buildShadowsocks($user['uuid'], $item);
-            }elseif ($item['type'] === 'vmess') {
-                $uri .= self::buildVmess($user['uuid'], $item);
-            }elseif ($item['type'] === 'vless' && (($item['network'] ?? null) === 'tcp' || ($item['network'] ?? null) === 'ws')) {
-                $uri .= self::buildVless($user['uuid'], $item);
-            }elseif ($item['type'] === 'trojan' && (($item['network'] ?? null) !== 'grpc')) {
-                $uri .= self::buildTrojan($user['uuid'], $item);
-            }elseif ($item['type'] === 'hysteria' && $item['version'] === 2) { //loon只支持hysteria2
-                $uri .= self::buildHysteria($user['uuid'], $item);
-            }elseif ($item['type'] === 'anytls') {
-                $uri .= self::buildAnytls($user['uuid'], $item);
+            switch ($item['type']) {
+                case 'shadowsocks':
+                    $uri .= self::buildShadowsocks($user['uuid'], $item);
+                    break;
+                case 'vmess':
+                    $uri .= self::buildVmess($user['uuid'], $item);
+                    break;
+                case 'vless':
+                    $uri .= self::buildVless($user['uuid'], $item);
+                    break;
+                case 'trojan':
+                    $uri .= self::buildTrojan($user['uuid'], $item);
+                    break;
+                case 'hysteria':
+                case 'hysteria2':
+                    $uri .= self::buildHysteria($user['uuid'], $item);
+                    break;
+                case 'tuic':
+                    $uri .= self::buildTuic($user['uuid'], $item);
+                    break;
+                case 'anytls':
+                    $uri .= self::buildAnytls($user['uuid'], $item);
+                    break;
             }
         }
-        return $uri;
-    }
 
+        return ServerNormalizer::makeResponse($uri, 'text/plain; charset=utf-8', $user, $appName);
+    }
 
     public static function buildShadowsocks($password, $server)
     {
-        if ($server['cipher'] === '2022-blake3-aes-128-gcm') {
-            $serverKey = Helper::getServerKey($server['created_at'], 16);
-            $userKey = Helper::uuidToBase64($password, 16);
-            $password = "{$serverKey}:{$userKey}";
-        } elseif ($server['cipher'] === '2022-blake3-aes-256-gcm') {
-            $serverKey = Helper::getServerKey($server['created_at'], 32);
-            $userKey = Helper::uuidToBase64($password, 32);
-            $password = "{$serverKey}:{$userKey}";
-        }
+        $server = ServerNormalizer::normalize($server);
+        $password = ServerNormalizer::ss2022Password((string)$password, $server);
+
         $config = [
             "{$server['name']}=Shadowsocks",
+            $server['host'],
+            $server['port'],
+            $server['cipher'],
+            "\"{$password}\"",
         ];
-        $config[] = $server['host'];
-        $config[] = $server['port'];
-        $config[] = $server['cipher'];
-        $config[] = $password;
 
-        if (isset($server['obfs']) && $server['obfs'] === 'http') {
-            $config[] = "obfs-name={$server['obfs']}";
-            if (isset($server['obfs-host']) && !empty($server['obfs-host'])) {
-                $config[] = "obfs-host={$server['obfs-host']}";
+        $obfs = ServerNormalizer::ssHttpObfs($server);
+        if ($obfs !== null) {
+            $config[] = 'obfs-name=http';
+            if ($obfs['host'] !== '') {
+                $config[] = "obfs-host={$obfs['host']}";
             }
-            if (isset($server['obfs-path'])) {
-                $config[] = "obfs-uri={$server['obfs-path']}";
+            if ($obfs['path'] !== '') {
+                $config[] = "obfs-uri={$obfs['path']}";
             }
         }
         $config[] = 'fast-open=false';
         $config[] = 'udp=true';
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
 
-        return $uri;
+        return implode(',', $config) . "\r\n";
     }
 
     public static function buildVmess($uuid, $server)
     {
-        $networkSettings = ($server['networkSettings'] ?? $server['network_settings'] ?? null) ?? [];
+        $server = ServerNormalizer::normalize($server);
+        $ns = ServerNormalizer::networkSettings($server);
+        $network = $server['network'] ?? 'tcp';
+
         $config = [
             "{$server['name']}=vmess",
             "{$server['host']}",
             "{$server['port']}",
-            $networkSettings['security'] ?? 'auto',
-            "{$uuid}",
+            $ns['security'] ?? 'auto',
+            "\"{$uuid}\"",
             'fast-open=false',
             'udp=true',
-            "alterId=0"
+            'alterId=0',
         ];
 
-        if ($server['network'] === 'tcp') {
-            array_push($config, 'transport=tcp');
-            if (($server['networkSettings'] ?? $server['network_settings'] ?? null)) {
-                $tcpSettings = ($server['networkSettings'] ?? $server['network_settings'] ?? null);
-                if (isset($tcpSettings['header']['type']) && !empty($tcpSettings['header']['type']) && $tcpSettings['header']['type'] == 'http')
-                    $config = str_replace('transport=tcp', "transport={$tcpSettings['header']['type']}", $config);
-                if (isset($tcpSettings['header']['request']['path'][0]) && !empty($tcpSettings['header']['request']['path'][0]))
-                    array_push($config, "path={$tcpSettings['header']['request']['path'][0]}");
-                if (isset($tcpSettings['header']['request']['headers']['Host'][0]) && !empty($tcpSettings['header']['request']['headers']['Host'][0]))
-                    array_push($config, "host={$tcpSettings['header']['request']['headers']['Host'][0]}");
+        if ($network === 'tcp' || $network === '') {
+            if (($ns['header']['type'] ?? '') === 'http') {
+                $config[] = 'transport=http';
+                if (!empty($ns['header']['request']['path'][0])) {
+                    $config[] = "path={$ns['header']['request']['path'][0]}";
+                }
+                if (!empty($ns['header']['request']['headers']['Host'][0])) {
+                    $config[] = "host={$ns['header']['request']['headers']['Host'][0]}";
+                }
+            } else {
+                $config[] = 'transport=tcp';
             }
-        }
-        if ($server['tls']) {
-            array_push($config, 'over-tls=true');
-            if (($server['tlsSettings'] ?? $server['tls_settings'] ?? null)) {
-                $tlsSettings = ($server['tlsSettings'] ?? $server['tls_settings'] ?? null);
-                $allowInsecure = (int)($tlsSettings['allowInsecure'] ?? $tlsSettings['allow_insecure'] ?? 0);
-                array_push($config, 'skip-cert-verify=' . ($allowInsecure ? 'true' : 'false'));
-                $sni = $tlsSettings['serverName'] ?? $tlsSettings['server_name'] ?? '';
-                if ($sni !== '') array_push($config, "tls-name={$sni}");
+        } elseif ($network === 'ws') {
+            $config[] = 'transport=ws';
+            if (!empty($ns['path'])) {
+                $config[] = "path={$ns['path']}";
             }
-        }
-        if ($server['network'] === 'ws') {
-            array_push($config, 'transport=ws');
-            if (($server['networkSettings'] ?? $server['network_settings'] ?? null)) {
-                $wsSettings = ($server['networkSettings'] ?? $server['network_settings'] ?? null);
-                if (isset($wsSettings['path']) && !empty($wsSettings['path']))
-                    array_push($config, "path={$wsSettings['path']}");
-                if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host']))
-                    array_push($config, "host={$wsSettings['headers']['Host']}");
+            $host = $ns['headers']['Host'] ?? ($ns['host'] ?? '');
+            if ($host !== '') {
+                $config[] = "host={$host}";
             }
         }
 
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
-        return $uri;
+        if (ServerNormalizer::tlsMode($server) === 1) {
+            $config[] = 'over-tls=true';
+            $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+            $sni = ServerNormalizer::serverName($server);
+            if ($sni !== '') {
+                $config[] = "tls-name={$sni}";
+            }
+        }
+
+        return implode(',', $config) . "\r\n";
     }
 
     public static function buildVless($uuid, $server)
     {
+        $server = ServerNormalizer::normalize($server);
+        $ns = ServerNormalizer::networkSettings($server);
+        $network = $server['network'] ?? 'tcp';
+        $tlsMode = ServerNormalizer::tlsMode($server);
+        $sni = ServerNormalizer::serverName($server);
+
         $config = [
-            "{$server['name']}=vless",
+            "{$server['name']}=VLESS",
             "{$server['host']}",
             "{$server['port']}",
-            "{$uuid}",
-            'fast-open=false',
-            'udp=true',
-            "alterId=0"
+            "\"{$uuid}\"",
         ];
 
-        if ($server['network'] === 'tcp') {
-            array_push($config, 'transport=tcp');
-            if ($server['network_settings']) {
-                $tcpSettings = $server['network_settings'];
-                if (isset($tcpSettings['header']['type']) && !empty($tcpSettings['header']['type']) && $tcpSettings['header']['type'] == 'http')
-                    $config = str_replace('transport=tcp', "transport={$tcpSettings['header']['type']}", $config);
-                if (isset($tcpSettings['header']['request']['path'][0]) && !empty($tcpSettings['header']['request']['path'][0]))
-                    array_push($config, "path={$tcpSettings['header']['request']['path'][0]}");
-                if (isset($tcpSettings['header']['request']['headers']['Host'][0]) && !empty($tcpSettings['header']['request']['headers']['Host'][0]))
-                    array_push($config, "host={$tcpSettings['header']['request']['headers']['Host'][0]}");
-            }
-        }
-        if ($server['tls'] === 1) {
-            array_push($config, 'over-tls=true');
-            array_push($config, "flow={$server['flow']}");
-            if ($server['tls_settings']) {
-                $tlsSettings = $server['tls_settings'];
-                if (!empty($tlsSettings['allow_insecure'] ?? 0))
-                    array_push($config, 'skip-cert-verify=true');
-                if (isset($tlsSettings['server_name']) && !empty($tlsSettings['server_name']))
-                    array_push($config, "tls-name={$tlsSettings['server_name']}");
-            }
-        }elseif($server['tls'] === 2){
-            array_push($config, "flow={$server['flow']}");
-            if ($server['tls_settings']) {
-                $tlsSettings = $server['tls_settings'];
-                if (isset($tlsSettings['public_key']) && !empty($tlsSettings['public_key']))
-                    array_push($config, "public-key={$tlsSettings['public_key']}");
-                if (isset($tlsSettings['short_id']) && !empty($tlsSettings['short_id']))
-                    array_push($config, "short-id={$tlsSettings['short_id']}");
-                if (isset($tlsSettings['server_name']) && !empty($tlsSettings['server_name']))
-                    array_push($config, "sni={$tlsSettings['server_name']}");
-                if (!empty($tlsSettings['allow_insecure'] ?? 0))
-                    array_push($config, 'skip-cert-verify=true');
-            }
-        }
-        if ($server['network'] === 'ws') {
-            array_push($config, 'transport=ws');
-            if ($server['network_settings']) {
-                $wsSettings = $server['network_settings'];
-                if (isset($wsSettings['path']) && !empty($wsSettings['path']))
-                    array_push($config, "path={$wsSettings['path']}");
-                if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host']))
-                    array_push($config, "host={$wsSettings['headers']['Host']}");
-            }
+        switch ($network) {
+            case 'tcp':
+            case 'raw':
+            case '':
+                if (($ns['header']['type'] ?? '') === 'http') {
+                    $config[] = 'transport=http';
+                    if (!empty($ns['header']['request']['path'][0])) {
+                        $config[] = "path={$ns['header']['request']['path'][0]}";
+                    }
+                    if (!empty($ns['header']['request']['headers']['Host'][0])) {
+                        $config[] = "host={$ns['header']['request']['headers']['Host'][0]}";
+                    }
+                } else {
+                    $config[] = 'transport=tcp';
+                }
+                break;
+            case 'ws':
+                $config[] = 'transport=ws';
+                if (!empty($ns['path'])) {
+                    $config[] = "path={$ns['path']}";
+                }
+                $host = $ns['headers']['Host'] ?? ($ns['host'] ?? '');
+                if ($host !== '') {
+                    $config[] = "host={$host}";
+                }
+                break;
+            case 'grpc':
+                $config[] = 'transport=grpc';
+                if (!empty($ns['serviceName'])) {
+                    $config[] = "service-name={$ns['serviceName']}";
+                }
+                break;
+            case 'xhttp':
+                $config[] = 'transport=xhttp';
+                if (!empty($ns['path'])) {
+                    $config[] = "path={$ns['path']}";
+                }
+                $host = $ns['host'] ?? ($ns['headers']['Host'] ?? '');
+                if ($host !== '') {
+                    $config[] = "host={$host}";
+                }
+                if (!empty($ns['mode'])) {
+                    $config[] = "mode={$ns['mode']}";
+                }
+                break;
         }
 
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
-        return $uri;
+        if (!empty($server['flow'])) {
+            $config[] = "flow={$server['flow']}";
+        }
+
+        $encryption = ServerNormalizer::vlessEncryptionString($server);
+        if ($encryption !== null) {
+            $config[] = "encryption=\"{$encryption}\"";
+        }
+
+        if ($tlsMode === 2) {
+            $pbk = ServerNormalizer::publicKey($server);
+            if ($pbk !== '') {
+                $config[] = "public-key=\"{$pbk}\"";
+            }
+            $sid = ServerNormalizer::shortId($server);
+            if ($sid !== '') {
+                $config[] = "short-id={$sid}";
+            }
+            $config[] = 'over-tls=true';
+            if ($sni !== '') {
+                $config[] = "sni={$sni}";
+            }
+            $config[] = 'tls-profile=' . ServerNormalizer::fingerprint($server, 'chrome');
+        } elseif ($tlsMode === 1) {
+            $config[] = 'over-tls=true';
+            if ($sni !== '') {
+                $config[] = "sni={$sni}";
+            }
+            $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+        }
+
+        $config[] = 'fast-open=false';
+        $config[] = 'udp=true';
+
+        return implode(',', $config) . "\r\n";
     }
-    
+
     public static function buildTrojan($password, $server)
     {
+        $server = ServerNormalizer::normalize($server);
+        $ns = ServerNormalizer::networkSettings($server);
+        $network = $server['network'] ?? 'tcp';
+        $sni = ServerNormalizer::serverName($server);
+
         $config = [
             "{$server['name']}=trojan",
             "{$server['host']}",
             "{$server['port']}",
-            "{$password}",
-            !empty($server['server_name']) ? "tls-name={$server['server_name']}" : "",
-            'fast-open=false',
-            'udp=true'
+            "\"{$password}\"",
         ];
-        if (!empty($server['allow_insecure'])) {
-            array_push($config, $server['allow_insecure'] ? 'skip-cert-verify=true' : 'skip-cert-verify=false');
+        if ($sni !== '') {
+            $config[] = "tls-name={$sni}";
         }
-        if (isset($server['network']) && (string)$server['network'] === 'ws') {
-            array_push($config, 'ws=true');
-            if ($server['network_settings']) {
-                $wsSettings = $server['network_settings'];
-                if (isset($wsSettings['path']) && !empty($wsSettings['path']))
-                    array_push($config, "ws-path={$wsSettings['path']}");
-                if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host']))
-                    array_push($config, "ws-headers=Host:{$wsSettings['headers']['Host']}");
-            }
+        $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+
+        switch ($network) {
+            case 'ws':
+                $config[] = 'transport=ws';
+                if (!empty($ns['path'])) {
+                    $config[] = "path={$ns['path']}";
+                }
+                $host = $ns['headers']['Host'] ?? ($ns['host'] ?? '');
+                if ($host !== '') {
+                    $config[] = "host={$host}";
+                }
+                break;
+            case 'grpc':
+                $config[] = 'transport=grpc';
+                if (!empty($ns['serviceName'])) {
+                    $config[] = "service-name={$ns['serviceName']}";
+                }
+                break;
+            case 'xhttp':
+                $config[] = 'transport=xhttp';
+                if (!empty($ns['path'])) {
+                    $config[] = "path={$ns['path']}";
+                }
+                $host = $ns['host'] ?? ($ns['headers']['Host'] ?? '');
+                if ($host !== '') {
+                    $config[] = "host={$host}";
+                }
+                if (!empty($ns['mode'])) {
+                    $config[] = "mode={$ns['mode']}";
+                }
+                break;
         }
-        $config = array_filter($config);
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
-        return $uri;
+
+        $config[] = 'fast-open=false';
+        $config[] = 'udp=true';
+
+        return implode(',', $config) . "\r\n";
     }
-    
+
     public static function buildHysteria($password, $server)
     {
-
-        $parts = explode(",",$server['port']);
-        $firstPart = $parts[0];
-        if (strpos($firstPart, '-') !== false) {
-            $range = explode('-', $firstPart);
-            $firstPort = $range[0];
-        } else {
-            $firstPort = $firstPart;
-        }
+        $server = ServerNormalizer::normalize($server);
+        $firstPort = ServerNormalizer::firstPort($server);
+        $sni = ServerNormalizer::serverName($server);
+        $alpn = ServerNormalizer::alpn($server, ['h3']);
 
         $config = [
-            "{$server['name']}=hysteria2",
+            "{$server['name']}=Hysteria2",
             "{$server['host']}",
             "{$firstPort}",
-            "password={$password}",
-            "download-bandwidth={$server['up_mbps']}",
-            $server['server_name'] ? "sni={$server['server_name']}" : "",
-            'udp=true'
+            "\"{$password}\"",
         ];
-        if (!empty($server['insecure'])) {
-            array_push($config, $server['insecure'] ? 'skip-cert-verify=true' : 'skip-cert-verify=false');
+
+        if ($sni !== '') {
+            $config[] = "sni={$sni}";
         }
-        if (isset($server['obfs'])){
-            array_push($config, 'salamander-password=' . $server['obfs_password']);
+        $config[] = 'alpn="' . $alpn[0] . '"';
+
+        if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
+            $config[] = "salamander-password={$server['obfs_password']}";
         }
-        $config = array_filter($config);
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
-        return $uri;
+
+        $hopping = ServerNormalizer::portHoppingRange($server);
+        if ($hopping !== null) {
+            $ports = ServerNormalizer::singboxServerPorts($hopping);
+            if (!empty($ports)) {
+                $config[] = 'server-ports="' . implode(',', $ports) . '"';
+                $hopInterval = ServerNormalizer::hopInterval($server, 30);
+                $config[] = "hop-interval={$hopInterval}";
+            }
+        }
+
+        $downMbps = (int)($server['up_mbps'] ?? 0);
+        if ($downMbps > 0) {
+            $config[] = "download-bandwidth={$downMbps}";
+        }
+
+        $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+        $config[] = 'fast-open=true';
+        $config[] = 'udp=true';
+
+        return implode(',', $config) . "\r\n";
+    }
+
+    public static function buildTuic($uuid, $server)
+    {
+        $server = ServerNormalizer::normalize($server);
+        $firstPort = ServerNormalizer::firstPort($server);
+        $sni = ServerNormalizer::serverName($server);
+        $alpn = ServerNormalizer::alpn($server, ['h3']);
+
+        $config = [
+            "{$server['name']}=TUIC",
+            "{$server['host']}",
+            "{$firstPort}",
+            "uuid=\"{$uuid}\"",
+            "password=\"{$uuid}\"",
+        ];
+        if ($sni !== '') {
+            $config[] = "sni={$sni}";
+        }
+        $config[] = 'alpn="' . $alpn[0] . '"';
+        $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+        $config[] = 'udp=true';
+
+        return implode(',', $config) . "\r\n";
     }
 
     public static function buildAnytls($password, $server)
     {
+        $server = ServerNormalizer::normalize($server);
+        $sni = ServerNormalizer::serverName($server);
+
         $config = [
-            "{$server['name']}=anytls",
+            "{$server['name']}=AnyTLS",
             "{$server['host']}",
             "{$server['port']}",
-            "{$password}",
-            "udp=true"
+            "\"{$password}\"",
         ];
-        $tlsSettings = $server['tls_settings'] ?? [];
-        $sni = $server['server_name'] ?? $tlsSettings['server_name'] ?? '';
-        if ($sni) {
+        if ($sni !== '') {
             $config[] = "sni={$sni}";
         }
-        $insecure = $server['insecure'] ?? $tlsSettings['allow_insecure'] ?? 0;
-        $config[] = 'skip-cert-verify=' . ($insecure ? 'true' : 'false');
+        $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+        $config[] = 'tls-profile=' . ServerNormalizer::fingerprint($server, 'chrome');
+        $config[] = 'udp=true';
 
-        $uri = implode(',', $config);
-        $uri .= "\r\n";
-        return $uri;
+        return implode(',', $config) . "\r\n";
     }
 }

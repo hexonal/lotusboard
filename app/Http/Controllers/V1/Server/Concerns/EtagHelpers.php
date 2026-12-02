@@ -17,6 +17,13 @@ trait EtagHelpers
             return false;
         }
         foreach (explode(',', $header) as $token) {
+            $token = trim($token);
+            if ($token === '*') {
+                return true;
+            }
+            if (stripos($token, 'W/') === 0) {
+                $token = substr($token, 2);
+            }
             $token = trim($token, " \t\"");
             if ($token !== '' && hash_equals($eTag, $token)) {
                 return true;

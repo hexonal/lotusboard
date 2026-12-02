@@ -119,7 +119,11 @@ class AppConfigTest extends TestCase
         $this->assertSame('xtls-rprx-vision', $node['flow']);
         $this->assertSame('www.apple.com', $node['servername']);
         $this->assertSame('chrome', $node['client-fingerprint']);
-        $this->assertSame(['public-key' => 'test-public-key', 'short-id' => '1234567812345678'], $node['reality-opts']);
+        $this->assertSame([
+            'public-key' => 'test-public-key',
+            'short-id' => '1234567812345678',
+            'support-x25519mlkem768' => true,
+        ], $node['reality-opts']);
         $this->assertContains($node['name'], $config['proxy-groups'][0]['proxies']);
         $this->assertSame([$node['name']], $config['proxy-groups'][1]['proxies']);
         $this->assertSame('Panel: "App"', $config['proxy-groups'][0]['name']);

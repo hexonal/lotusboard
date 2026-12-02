@@ -56,10 +56,15 @@ class ConfigController extends Controller
 
     public function setTelegramWebhook(Request $request)
     {
-        $hookUrl = secure_url('/api/v1/guest/telegram/webhook?access_token=' . md5(config('v2board.telegram_bot_token', $request->input('telegram_bot_token'))));
-        $telegramService = new TelegramService($request->input('telegram_bot_token'));
+        $botToken = trim((string)($request->input('telegram_bot_token') ?: config('v2board.telegram_bot_token', '')));
+        if ($botToken === '') {
+            abort(422, 'Telegram Bot Token 未配置');
+        }
+        $secretToken = md5($botToken);
+        $hookUrl = secure_url('/api/v1/guest/telegram/webhook?access_token=' . $secretToken);
+        $telegramService = new TelegramService($botToken);
         $telegramService->getMe();
-        $telegramService->setWebhook($hookUrl);
+        $telegramService->setWebhook($hookUrl, $secretToken);
         return response([
             'data' => true
         ]);
@@ -199,8 +204,20 @@ class ConfigController extends Controller
                 $config[$k] = $data[$k];
             }
         }
-        $data = var_export($config, 1);
-        if (!File::put(base_path() . '/config/v2board.php', "<?php\n return $data ;")) {
+        $exported = "<?php\n return " . var_export($config, true) . " ;";
+        $configPath = base_path() . '/config/v2board.php';
+        $configDir = dirname($configPath);
+        $tmpPath = tempnam($configDir, 'v2board.php.');
+        if ($tmpPath === false) {
+            abort(500, '修改失败');
+        }
+        if (file_put_contents($tmpPath, $exported, LOCK_EX) === false) {
+            @unlink($tmpPath);
+            abort(500, '修改失败');
+        }
+        @chmod($tmpPath, 0644);
+        if (!@rename($tmpPath, $configPath)) {
+            @unlink($tmpPath);
             abort(500, '修改失败');
         }
         if (function_exists('opcache_reset')) {

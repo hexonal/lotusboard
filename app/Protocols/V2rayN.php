@@ -2,7 +2,7 @@
 
 namespace App\Protocols;
 
-
+use App\Protocols\Support\ServerNormalizer;
 use App\Utils\Helper;
 
 class V2rayN
@@ -19,11 +19,18 @@ class V2rayN
 
     public function handle()
     {
+        $appName = config('v2board.app_name', 'V2Board');
         $uri = '';
 
         foreach ($this->servers as $server) {
-            $uri .= Helper::buildUri($this->user['uuid'], $server);
+            $uri .= Helper::buildUri($this->user['uuid'], $server, ['include_finalmask' => true]);
         }
-        return base64_encode($uri);
+
+        return ServerNormalizer::makeResponse(
+            base64_encode($uri),
+            'text/plain; charset=utf-8',
+            $this->user,
+            $appName
+        );
     }
 }

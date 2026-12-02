@@ -6,14 +6,17 @@
                 "tag": "local"
             },
             {
-                "type": "udp",
+                "type": "https",
                 "tag": "remote",
-                "server": "1.1.1.1"
+                "server": "1.1.1.1",
+                "path": "/dns-query",
+                "detour": "节点选择"
             },
             {
-                "type": "udp",
+                "type": "https",
                 "tag": "cn",
-                "server": "223.5.5.5"
+                "server": "223.5.5.5",
+                "path": "/dns-query"
             }
         ],
         "rules": [
@@ -25,6 +28,7 @@
                 "server": "cn"
             }
         ],
+        "strategy": "prefer_ipv4",
         "final": "remote"
     },
     "inbounds": [
@@ -36,7 +40,7 @@
                 "2001:0470:f9da:fdfa::1/64"
             ],
             "auto_route": true,
-            "mtu": 9000,
+            "mtu": 1500,
             "stack": "system",
             "strict_route": true,
             "route_exclude_address_set": ["geoip-cn"]
@@ -126,16 +130,9 @@
         "auto_detect_interface": true,
         "final": "节点选择",
         "default_domain_resolver": {
-            "server": "remote"
+            "server": "local"
         },
         "rule_set": [
-            {
-                "tag": "geosite-geolocation-!cn",
-                "type": "remote",
-                "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
-                "download_detour": "节点选择"
-            },
             {
                 "tag": "geoip-cn",
                 "type": "remote",
@@ -161,7 +158,8 @@
     },
     "experimental": {
         "cache_file": {
-            "enabled": true
+            "enabled": true,
+            "store_rdrc": true
         },
         "clash_api": {
             "default_mode": "海外代理",

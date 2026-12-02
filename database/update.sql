@@ -860,3 +860,16 @@ CHANGE `action_value` `action_value` text NULL AFTER `action`;
 ALTER TABLE `v2_server_v2node`
 ADD `finalmask_tcp` varchar(32) DEFAULT NULL COMMENT 'TCP层finalmask类型(如xmc)' AFTER `encryption_settings`,
 ADD `finalmask_tcp_settings` text COMMENT 'finalmask配置(如xmc的hostname/usernames/password)' AFTER `finalmask_tcp`;
+
+ALTER TABLE `v2_server_v2node`
+MODIFY `port` varchar(64) NOT NULL,
+MODIFY `network` varchar(32) NOT NULL,
+ADD `ignore_client_bandwidth` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'hysteria2忽略客户端带宽(force-brutal)' AFTER `down_mbps`;
+
+ALTER TABLE `v2_server_hysteria`
+MODIFY `port` varchar(64) NOT NULL,
+ADD `ignore_client_bandwidth` tinyint(1) NOT NULL DEFAULT '0' COMMENT 'hysteria2忽略客户端带宽(force-brutal)' AFTER `down_mbps`;
+
+ALTER TABLE `v2_user`
+ADD INDEX `idx_group_banned_expired` (`group_id`, `banned`, `expired_at`),
+ADD INDEX `idx_device_banned` (`device_limit`, `banned`);

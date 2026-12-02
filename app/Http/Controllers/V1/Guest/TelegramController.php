@@ -14,7 +14,19 @@ class TelegramController extends Controller
 
     public function __construct(Request $request)
     {
-        if ($request->input('access_token') !== md5(config('v2board.telegram_bot_token'))) {
+        $botToken = (string)config('v2board.telegram_bot_token', '');
+        if ($botToken === '') {
+            abort(401);
+        }
+
+        $expected = md5($botToken);
+        $headerToken = $request->header('X-Telegram-Bot-Api-Secret-Token');
+        $queryToken = $request->input('access_token');
+        $provided = (is_string($headerToken) && $headerToken !== '')
+            ? $headerToken
+            : (is_string($queryToken) ? $queryToken : '');
+
+        if ($provided === '' || !hash_equals($expected, $provided)) {
             abort(401);
         }
 

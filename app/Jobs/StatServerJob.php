@@ -2,7 +2,6 @@
 
 namespace App\Jobs;
 
-use App\Models\StatServer;
 use Illuminate\Bus\Queueable;
 use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
@@ -13,8 +12,7 @@ use Illuminate\Support\Facades\DB;
 class StatServerJob implements ShouldQueue
 {
     use Dispatchable, InteractsWithQueue, Queueable, SerializesModels;
-    //protected $u;
-    //protected $d;
+
     protected $data;
     protected $server;
     protected $protocol;
@@ -28,11 +26,9 @@ class StatServerJob implements ShouldQueue
      *
      * @return void
      */
-    public function __construct(array $data,array $server, $protocol, $recordType = 'd')
+    public function __construct(array $data, array $server, $protocol, $recordType = 'd')
     {
         $this->onQueue('stat');
-        //$this->u = $u;
-        //$this->d = $d;
         $this->data = $data;
         $this->server = $server;
         $this->protocol = $protocol;
@@ -40,48 +36,47 @@ class StatServerJob implements ShouldQueue
     }
 
     /**
-     * Execute the job.
+     * Execute the job using a single lock-free atomic upsert (relies on UNIQUE KEY server_id_server_type_record_at).
      *
      * @return void
      */
     public function handle()
     {
         $recordAt = strtotime(date('Y-m-d'));
-        if ($this->recordType === 'm') {
-            //
+        $now = time();
+        $u = 0;
+        $d = 0;
+
+        foreach ($this->data as $traffic) {
+            if (!is_array($traffic) || count($traffic) < 2) {
+                continue;
+            }
+            $u += max(0, (int)$traffic[0]);
+            $d += max(0, (int)$traffic[1]);
         }
+
+        if ($u <= 0 && $d <= 0) {
+            return;
+        }
+
         try {
-            DB::beginTransaction();
-            $u = 0;
-            $d = 0;
-            foreach(array_keys($this->data) as $userId){
-                $u += $this->data[$userId][0];
-                $d += $this->data[$userId][1];
-            }
-            $serverdata = StatServer::lockForUpdate()
-                ->where('record_at', $recordAt)
-                ->where('server_id', $this->server['id'])
-                ->where('server_type', $this->protocol)
-                ->lockForUpdate()->first();
-            if ($serverdata) {
-                $serverdata->update([
-                    'u' => $serverdata['u'] + $u,
-                    'd' => $serverdata['d'] + $d
-                ]);
-            } else {
-                StatServer::create([
-                    'server_id' => $this->server['id'],
-                    'server_type' => $this->protocol,
-                    'u' => $u,
-                    'd' => $d,
-                    'record_type' => $this->recordType,
-                    'record_at' => $recordAt
-                ]);
-            }
-            DB::commit();
-        } catch (\Exception $e) {
-            DB::rollback();
-            abort(500, '节点统计数据失败'. $e->getMessage());
+            DB::statement(
+                'INSERT INTO `v2_stat_server` (`server_id`, `server_type`, `u`, `d`, `record_type`, `record_at`, `created_at`, `updated_at`) '
+                . 'VALUES (?, ?, ?, ?, ?, ?, ?, ?) '
+                . 'ON DUPLICATE KEY UPDATE `u` = `u` + VALUES(`u`), `d` = `d` + VALUES(`d`), `updated_at` = VALUES(`updated_at`)',
+                [
+                    (int)$this->server['id'],
+                    (string)$this->protocol,
+                    $u,
+                    $d,
+                    (string)$this->recordType,
+                    $recordAt,
+                    $now,
+                    $now,
+                ]
+            );
+        } catch (\Throwable $e) {
+            abort(500, '节点统计数据失败' . $e->getMessage());
         }
     }
 }

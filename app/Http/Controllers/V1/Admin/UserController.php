@@ -77,6 +77,11 @@ class UserController extends Controller
         $res = $userModel->forPage($current, $pageSize)
             ->get();
         $plan = Plan::get();
+        $pageUserIds = [];
+        for ($i = 0; $i < count($res); $i++) {
+            $pageUserIds[] = (int)$res[$i]['id'];
+        }
+        $aliveByUser = \App\Services\AliveIpService::getUsersAlive($pageUserIds);
         for ($i = 0; $i < count($res); $i++) {
             for ($k = 0; $k < count($plan); $k++) {
                 if ($plan[$k]['id'] == $res[$i]['plan_id']) {
@@ -86,7 +91,7 @@ class UserController extends Controller
             //统计在线设备
             $countalive = 0;
             $ips = [];
-            $ips_array = Cache::get('ALIVE_IP_USER_'. $res[$i]['id']);
+            $ips_array = $aliveByUser[(int)$res[$i]['id']] ?? null;
             if ($ips_array) {
                 $countalive = $ips_array['alive_ip'];
                 foreach($ips_array as $nodetypeid => $data) {

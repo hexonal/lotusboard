@@ -25,6 +25,7 @@ class HysteriaController extends Controller
             'rate' => 'required|numeric',
             'up_mbps' => 'nullable|numeric',
             'down_mbps' => 'nullable|numeric',
+            'ignore_client_bandwidth' => 'nullable|boolean',
             'obfs' => 'nullable',
             'obfs_password' => 'nullable',
             'server_name' => 'nullable',
@@ -36,6 +37,11 @@ class HysteriaController extends Controller
         }
         if (!isset($params['down_mbps'])) {
             $params['down_mbps'] = 0;
+        }
+        if ($request->has('ignore_client_bandwidth')) {
+            $params['ignore_client_bandwidth'] = filter_var($params['ignore_client_bandwidth'], FILTER_VALIDATE_BOOLEAN) ? 1 : 0;
+        } else {
+            unset($params['ignore_client_bandwidth']);
         }
 
         $isEdit = (bool)$request->input('id');

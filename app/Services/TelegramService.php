@@ -3,15 +3,22 @@ namespace App\Services;
 
 use App\Jobs\SendTelegramJob;
 use App\Models\User;
-use \Curl\Curl;
-use Illuminate\Mail\Markdown;
+use GuzzleHttp\Client as HttpClient;
+use GuzzleHttp\Exception\GuzzleException;
 
 class TelegramService {
     protected $api;
+    protected $http;
 
-    public function __construct($token = '')
+    public function __construct($token = '', ?HttpClient $http = null)
     {
-        $this->api = 'https://api.telegram.org/bot' . config('v2board.telegram_bot_token', $token) . '/';
+        $resolvedToken = trim((string)($token ?: config('v2board.telegram_bot_token', '')));
+        $this->api = 'https://api.telegram.org/bot' . $resolvedToken . '/';
+        $this->http = $http ?? new HttpClient([
+            'timeout' => 10,
+            'connect_timeout' => 5,
+            'http_errors' => false,
+        ]);
     }
 
     public function sendMessage(int $chatId, string $text, string $parseMode = '')
@@ -19,11 +26,14 @@ class TelegramService {
         if ($parseMode === 'markdown') {
             $text = str_replace('_', '\_', $text);
         }
-        $this->request('sendMessage', [
+        $params = [
             'chat_id' => $chatId,
             'text' => $text,
-            'parse_mode' => $parseMode
-        ]);
+        ];
+        if ($parseMode !== '') {
+            $params['parse_mode'] = $parseMode;
+        }
+        $this->request('sendMessage', $params);
     }
 
     public function approveChatJoinRequest(int $chatId, int $userId)
@@ -47,20 +57,24 @@ class TelegramService {
         return $this->request('getMe');
     }
 
-    public function setWebhook(string $url)
+    public function setWebhook(string $url, ?string $secretToken = null)
     {
         $commands = $this->discoverCommands(base_path('app/Plugins/Telegram/Commands'));
         $this->setMyCommands($commands);
-        return $this->request('setWebhook', [
+        $params = [
             'url' => $url
-        ]);
+        ];
+        if ($secretToken !== null && $secretToken !== '') {
+            $params['secret_token'] = $secretToken;
+        }
+        return $this->request('setWebhook', $params);
     }
 
     public function discoverCommands(string $directory): array
     {
         $commands = [];
 
-        foreach (glob($directory . '/*.php') as $file) {
+        foreach (glob($directory . '/*.php') ?: [] as $file) {
             $className = 'App\\Plugins\\Telegram\\Commands\\' . basename($file, '.php');
 
             if (!class_exists($className)) {
@@ -100,23 +114,30 @@ class TelegramService {
         }
         return $commands;
     }
-    
+
     public function setMyCommands(array $commands)
     {
         $this->request('setMyCommands', [
-            'commands' => json_encode($commands),
+            'commands' => $commands,
         ]);
     }
 
     private function request(string $method, array $params = [])
     {
-        $curl = new Curl();
-        $curl->get($this->api . $method . '?' . http_build_query($params));
-        $response = $curl->response;
-        $curl->close();
-        if (!isset($response->ok)) abort(500, '请求失败');
+        try {
+            $res = $this->http->post($this->api . $method, [
+                'json' => $params,
+            ]);
+            $response = json_decode((string)$res->getBody());
+        } catch (GuzzleException $e) {
+            abort(500, '请求失败: ' . $e->getMessage());
+        }
+
+        if (!is_object($response) || !isset($response->ok)) {
+            abort(500, '请求失败');
+        }
         if (!$response->ok) {
-            abort(500, '来自TG的错误：' . $response->description);
+            abort(500, '来自TG的错误：' . ($response->description ?? 'unknown error'));
         }
         return $response;
     }

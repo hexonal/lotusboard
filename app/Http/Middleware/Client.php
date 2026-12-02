@@ -20,7 +20,7 @@ class Client
     public function handle($request, Closure $next)
     {
         $token = $request->input('token');
-        if (empty($token)) {
+        if (!is_string($token) || $token === '') {
             abort(403, 'token is null');
         }
         $submethod = (int)config('v2board.show_subscribe_method', 0);
@@ -56,7 +56,7 @@ class Client
                     }
                     $usertoken = $user->token;
                     $hash = hash_hmac('sha1', $counterBytes, $usertoken, false);
-                    if ($clienthash !== $hash) {
+                    if (!hash_equals($hash, (string)$clienthash)) {
                         abort(403, 'token is error');
                     }
                     Cache::put("totp_{$token}", $usertoken, $timestep);

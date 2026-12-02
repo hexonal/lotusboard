@@ -1,10 +1,23 @@
 <?php
 
 use Illuminate\Support\Str;
-use Linfo\Linfo;
 
-$lInfo = new Linfo();
-$parser = $lInfo->getParser();
+$supervisorDefaults = [
+    'connection' => 'redis',
+    'queue' => [
+        'order_handle',
+        'traffic_fetch',
+        'stat',
+        'send_email',
+        'send_email_mass',
+        'send_telegram',
+    ],
+    'balance' => 'auto',
+    'minProcesses' => (int)env('HORIZON_MIN_PROCESSES', 1),
+    'maxProcesses' => (int)env('HORIZON_MAX_PROCESSES', 10),
+    'tries' => 1,
+    'balanceCooldown' => 3,
+];
 
 return [
 
@@ -155,7 +168,7 @@ return [
     |
     */
 
-    'memory_limit' => 32,
+    'memory_limit' => (int)env('HORIZON_MEMORY_LIMIT', 128),
 
     /*
     |--------------------------------------------------------------------------
@@ -169,23 +182,11 @@ return [
     */
 
     'environments' => [
+        'production' => [
+            'V2board' => $supervisorDefaults,
+        ],
         'local' => [
-            'V2board' => [
-                'connection' => 'redis',
-                'queue' => [
-                    'order_handle',
-                    'traffic_fetch',
-                    'stat',
-                    'send_email',
-                    'send_email_mass',
-                    'send_telegram',
-                ],
-                'balance' => 'auto',
-                'minProcesses' => 1,
-                'maxProcesses' => (int)ceil($parser->getRam()['total'] / 1024 / 1024 / 1024 * 6),
-                'tries' => 1,
-                'balanceCooldown' => 3,
-            ],
+            'V2board' => $supervisorDefaults,
         ],
     ],
 ];

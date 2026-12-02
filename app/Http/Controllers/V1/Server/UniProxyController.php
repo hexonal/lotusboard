@@ -4,6 +4,7 @@ namespace App\Http\Controllers\V1\Server;
 
 use App\Http\Controllers\Controller;
 use App\Http\Controllers\V1\Server\Concerns\EtagHelpers;
+use App\Services\AliveIpService;
 use App\Services\ServerService;
 use App\Services\UserService;
 use App\Utils\CacheKey;
@@ -41,31 +42,43 @@ class UniProxyController extends Controller
     {
         ini_set('memory_limit', -1);
         Cache::put(CacheKey::get('SERVER_' . strtoupper($this->nodeType) . '_LAST_CHECK_AT', $this->nodeInfo->id), time(), 3600);
-        $users = $this->serverService->getAvailableUsers($this->nodeInfo->group_id)
-            ->map(function ($user) {
-                return array_filter($user->toArray(), function ($v) {
-                    return !is_null($v);
-                });
-            })->toArray();
 
-        $response['users'] = $users;
-        if (strpos($request->header('X-Response-Format'), 'msgpack') !== false) {
-            $packer = new Packer();
-            $response = $packer->pack($response);
-            $eTag = sha1($response);
-            if ($this->ifNoneMatchHit($request, $eTag)) {
-                abort(304);
+        $isMsgpack = strpos((string)$request->header('X-Response-Format', ''), 'msgpack') !== false;
+        $format = $isMsgpack ? 'msgpack' : 'json';
+        $groupIds = array_values(array_unique(array_map('intval', (array)$this->nodeInfo->group_id)));
+        sort($groupIds, SORT_NUMERIC);
+
+        $ttl = (int)config('v2board.server_user_cache_ttl', 15);
+        $buildPayload = function () use ($groupIds, $isMsgpack) {
+            $users = $this->serverService->getAvailableUsersForNode($groupIds);
+            $data = ['users' => $users];
+            if ($isMsgpack) {
+                $packer = new Packer();
+                $body = $packer->pack($data);
+            } else {
+                $body = json_encode($data);
             }
+            return [
+                'body' => $body,
+                'etag' => sha1($body),
+            ];
+        };
 
-            return response($response, 200, ['Content-Type' => 'application/x-msgpack'])->header('ETag', "\"{$eTag}\"");
+        if ($ttl > 0) {
+            $cacheKey = 'SERVER_USERS_V1_' . $format . '_' . implode('_', $groupIds);
+            $payload = Cache::remember($cacheKey, $ttl, $buildPayload);
         } else {
-            $eTag = sha1(json_encode($response));
-            if ($this->ifNoneMatchHit($request, $eTag)) {
-                abort(304);
-            }
-
-            return response($response)->header('ETag', "\"{$eTag}\"");
+            $payload = $buildPayload();
         }
+
+        $eTag = $payload['etag'];
+        if ($this->ifNoneMatchHit($request, $eTag)) {
+            abort(304);
+        }
+
+        $contentType = $isMsgpack ? 'application/x-msgpack' : 'application/json';
+        return response($payload['body'], 200, ['Content-Type' => $contentType])
+            ->header('ETag', "\"{$eTag}\"");
     }
 
     // 后端提交数据
@@ -111,22 +124,12 @@ class UniProxyController extends Controller
                 return [];
             }
 
-            $keys = [];
-            $idMap = [];
+            $userIds = [];
             foreach ($users as $user) {
-                $key = 'ALIVE_IP_USER_' . $user->id;
-                $keys[] = $key;
-                $idMap[$key] = $user->id;
+                $userIds[] = (int)$user->id;
             }
 
-            $results = Cache::many($keys);
-            $alive = [];
-            foreach ($results as $key => $data) {
-                if (is_array($data) && isset($data['alive_ip'])) {
-                    $alive[$idMap[$key]] = $data['alive_ip'];
-                }
-            }
-            return $alive;
+            return AliveIpService::getAliveCounts($userIds);
         });
         return response()->json(['alive' => (object)$alive]);
     }
@@ -144,61 +147,8 @@ class UniProxyController extends Controller
         if (!is_array($data)) {
             return response(['error' => 'Invalid online data format'], 400);
         }
-        $updateAt = time();
         $deviceLimitMode = (int)config('v2board.device_limit_mode', 0);
-
-        foreach ($data as $uid => $ips) {
-            if (!is_numeric($uid) || !is_array($ips)) {
-                continue;
-            }
-            $key = 'ALIVE_IP_USER_' . $uid;
-            // 按 user 维度加锁,消除多节点并发上报的 read-modify-write 竞态
-            // 使用闭包形式,Laravel 内部只在持有锁时 release,避免 file cache driver 下误删他人锁
-            try {
-                Cache::lock('LOCK_' . $key, 5)->block(2, function () use ($key, $ips, $updateAt, $deviceLimitMode) {
-                    $ips_array = Cache::get($key) ?? [];
-                    if (!is_array($ips_array)) {
-                        $ips_array = [];
-                    }
-
-                    $ips_array[$this->nodeType . $this->nodeId] = [
-                        'aliveips' => $ips,
-                        'lastupdateAt' => $updateAt,
-                    ];
-                    foreach ($ips_array as $nodetypeid => $oldips) {
-                        if ($nodetypeid !== 'alive_ip' && is_array($oldips) && ($updateAt - ($oldips['lastupdateAt'] ?? 0) > 100)) {
-                            unset($ips_array[$nodetypeid]);
-                        }
-                    }
-
-                    $count = 0;
-                    if ($deviceLimitMode === 1) {
-                        $ipmap = [];
-                        foreach ($ips_array as $nodetypeid => $newdata) {
-                            if ($nodetypeid !== 'alive_ip' && is_array($newdata) && isset($newdata['aliveips'])) {
-                                foreach ($newdata['aliveips'] as $ip_NodeId) {
-                                    $ip = explode("_", $ip_NodeId)[0];
-                                    $ipmap[$ip] = 1;
-                                }
-                            }
-                        }
-                        $count = count($ipmap);
-                    } else {
-                        foreach ($ips_array as $nodetypeid => $newdata) {
-                            if ($nodetypeid !== 'alive_ip' && is_array($newdata) && isset($newdata['aliveips'])) {
-                                $count += count($newdata['aliveips']);
-                            }
-                        }
-                    }
-                    $ips_array['alive_ip'] = $count;
-
-                    Cache::put($key, $ips_array, 120);
-                });
-            } catch (\Illuminate\Contracts\Cache\LockTimeoutException $e) {
-                // 拿不到锁就跳过本次写入,下次 push 还会再上报
-                continue;
-            }
-        }
+        AliveIpService::recordBatch((string)$this->nodeType, $this->nodeId, $data, $deviceLimitMode);
 
         return response(['data' => true]);
     }
@@ -282,11 +232,7 @@ class UniProxyController extends Controller
                 if ($this->nodeInfo->version == 1) {
                     $response['obfs'] = $this->nodeInfo->obfs_password ?? null;
                 } elseif ($this->nodeInfo->version == 2) {
-                    if ($this->nodeInfo->up_mbps == 0 && $this->nodeInfo->down_mbps == 0) {
-                        $response['ignore_client_bandwidth'] = true;
-                    } else {
-                        $response['ignore_client_bandwidth'] = false;
-                    }
+                    $response['ignore_client_bandwidth'] = !empty($this->nodeInfo->ignore_client_bandwidth);
                     $response['obfs'] = $this->nodeInfo->obfs ?? null;
                     $response['obfs-password'] = $this->nodeInfo->obfs_password ?? null;
                 }

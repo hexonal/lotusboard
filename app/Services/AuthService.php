@@ -19,16 +19,22 @@ class AuthService
         $this->user = $user;
     }
 
+    public const DEFAULT_JWT_TTL = 2592000; // 30 days
+
     public function generateAuthData(Request $request)
     {
         $guid = Helper::guid();
+        $now = time();
+        $ttl = max(60, (int)config('v2board.jwt_ttl', self::DEFAULT_JWT_TTL));
         $authData = JWT::encode([
             'id' => $this->user->id,
             'session' => $guid,
+            'iat' => $now,
+            'exp' => $now + $ttl,
         ], config('app.key'), 'HS256');
         self::addSession($this->user->id, $guid, [
             'ip' => $request->ip(),
-            'login_at' => time(),
+            'login_at' => $now,
             'ua' => $request->userAgent(),
             'auth_data' => $authData
         ]);
@@ -41,37 +47,64 @@ class AuthService
 
     public static function decryptAuthData($jwt)
     {
+        if (!is_string($jwt) || $jwt === '') {
+            return false;
+        }
         try {
-            if (!Cache::has($jwt)) {
-                $data = (array)JWT::decode($jwt, new Key(config('app.key'), 'HS256'));
-                if (!self::checkSession($data['id'], $data['session'])) return false;
-                $user = User::select([
-                    'id',
-                    'email',
-                    'is_admin',
-                    'is_staff'
-                ])
-                    ->find($data['id']);
-                if (!$user) return false;
-                Cache::put($jwt, $user->toArray(), 3600);
+            $cached = Cache::get($jwt);
+            if (is_array($cached)) {
+                if (!empty($cached['banned'])) {
+                    Cache::forget($jwt);
+                    return false;
+                }
+                return $cached;
             }
-            return Cache::get($jwt);
-        } catch (\Exception $e) {
+
+            $data = (array)JWT::decode($jwt, new Key(config('app.key'), 'HS256'));
+            if (!isset($data['id'], $data['session'])) {
+                return false;
+            }
+            if (!self::checkSession($data['id'], $data['session'])) {
+                return false;
+            }
+            $user = User::select([
+                'id',
+                'email',
+                'is_admin',
+                'is_staff',
+                'banned'
+            ])->find($data['id']);
+            if (!$user || !empty($user->banned)) {
+                return false;
+            }
+
+            $cacheTtl = 3600;
+            if (isset($data['exp']) && is_numeric($data['exp'])) {
+                $remaining = (int)$data['exp'] - time();
+                if ($remaining <= 0) {
+                    return false;
+                }
+                $cacheTtl = min($cacheTtl, $remaining);
+            }
+
+            $userData = $user->toArray();
+            Cache::put($jwt, $userData, $cacheTtl);
+            return $userData;
+        } catch (\Throwable $e) {
             return false;
         }
     }
 
     private static function checkSession($userId, $session)
     {
-        $sessions = (array)Cache::get(CacheKey::get("USER_SESSIONS", $userId)) ?? [];
-        if (!in_array($session, array_keys($sessions))) return false;
-        return true;
+        $sessions = (array)(Cache::get(CacheKey::get("USER_SESSIONS", $userId)) ?? []);
+        return array_key_exists($session, $sessions);
     }
 
     private static function addSession($userId, $guid, $meta)
     {
         $cacheKey = CacheKey::get("USER_SESSIONS", $userId);
-        $sessions = (array)Cache::get($cacheKey, []);
+        $sessions = (array)(Cache::get($cacheKey, []) ?? []);
         $sessions[$guid] = $meta;
         if (!Cache::put(
             $cacheKey,
@@ -82,13 +115,16 @@ class AuthService
 
     public function getSessions()
     {
-        return (array)Cache::get(CacheKey::get("USER_SESSIONS", $this->user->id), []);
+        return (array)(Cache::get(CacheKey::get("USER_SESSIONS", $this->user->id), []) ?? []);
     }
 
     public function removeSession($sessionId)
     {
         $cacheKey = CacheKey::get("USER_SESSIONS", $this->user->id);
-        $sessions = (array)Cache::get($cacheKey, []);
+        $sessions = (array)(Cache::get($cacheKey, []) ?? []);
+        if (isset($sessions[$sessionId]['auth_data']) && is_string($sessions[$sessionId]['auth_data'])) {
+            Cache::forget($sessions[$sessionId]['auth_data']);
+        }
         unset($sessions[$sessionId]);
         if (!Cache::put(
             $cacheKey,
@@ -100,9 +136,9 @@ class AuthService
     public function removeAllSession()
     {
         $cacheKey = CacheKey::get("USER_SESSIONS", $this->user->id);
-        $sessions = (array)Cache::get($cacheKey, []);
+        $sessions = (array)(Cache::get($cacheKey, []) ?? []);
         foreach ($sessions as $guid => $meta) {
-            if (isset($meta['auth_data'])) {
+            if (isset($meta['auth_data']) && is_string($meta['auth_data'])) {
                 Cache::forget($meta['auth_data']);
             }
         }

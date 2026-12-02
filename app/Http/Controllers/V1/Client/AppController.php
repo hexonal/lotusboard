@@ -50,7 +50,7 @@ class AppController extends Controller
                 array_push($proxy, \App\Protocols\Clash::buildVmess($user['uuid'], $item));
                 array_push($proxies, $item['name']);
             }
-            if ($item['type'] === 'vless') {
+            if ($item['type'] === 'vless' && ClashMeta::isSupported($item)) {
                 array_push($proxy, ClashMeta::buildVless($user['uuid'], $item));
                 array_push($proxies, $item['name']);
             }
@@ -72,10 +72,11 @@ class AppController extends Controller
 
     public function getVersion(Request $request)
     {
-        if (strpos($request->header('user-agent'), 'tidalab/4.0.0') !== false
-            || strpos($request->header('user-agent'), 'tunnelab/4.0.0') !== false
+        $ua = (string)$request->header('user-agent', '');
+        if (strpos($ua, 'tidalab/4.0.0') !== false
+            || strpos($ua, 'tunnelab/4.0.0') !== false
         ) {
-            if (strpos($request->header('user-agent'), 'Win64') !== false) {
+            if (strpos($ua, 'Win64') !== false) {
                 return response([
                     'data' => [
                         'version' => config('v2board.windows_version'),

@@ -177,8 +177,8 @@ class DeepbworkController extends Controller
 
     private function setRule(ServerVmess $server, object $json)
     {
-        $domainRules = array_filter(explode(PHP_EOL, config('v2board.server_v2ray_domain')));
-        $protocolRules = array_filter(explode(PHP_EOL, config('v2board.server_v2ray_protocol')));
+        $domainRules = array_filter(explode(PHP_EOL, (string)config('v2board.server_v2ray_domain', '')));
+        $protocolRules = array_filter(explode(PHP_EOL, (string)config('v2board.server_v2ray_protocol', '')));
         if ($server->ruleSettings) {
             $ruleSettings = $server->ruleSettings;
             // domain

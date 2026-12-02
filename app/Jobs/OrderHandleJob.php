@@ -9,6 +9,7 @@ use Illuminate\Contracts\Queue\ShouldQueue;
 use Illuminate\Foundation\Bus\Dispatchable;
 use Illuminate\Queue\InteractsWithQueue;
 use Illuminate\Queue\SerializesModels;
+use Illuminate\Support\Facades\DB;
 
 class OrderHandleJob implements ShouldQueue
 {
@@ -35,21 +36,26 @@ class OrderHandleJob implements ShouldQueue
      */
     public function handle()
     {
-        $order = Order::where('trade_no', $this->tradeNo)
-            ->first();
+        DB::transaction(function () {
+            $order = Order::where('trade_no', $this->tradeNo)
+                ->lockForUpdate()
+                ->first();
 
-        if (!$order) return;
+            if (!$order) {
+                return;
+            }
 
-        $orderService = new OrderService($order);
-        switch ($order->status) {
-            case 0:
-                if ($order->created_at <= (time() - 3600 * 2)) {
-                    $orderService->cancel();
-                }
-                break;
-            case 1:
-                $orderService->open();
-                break;
-        }
+            $orderService = new OrderService($order);
+            switch ((int)$order->status) {
+                case 0:
+                    if ($order->created_at <= (time() - 3600 * 2)) {
+                        $orderService->cancel();
+                    }
+                    break;
+                case 1:
+                    $orderService->open();
+                    break;
+            }
+        });
     }
 }

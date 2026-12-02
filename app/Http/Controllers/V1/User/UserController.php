@@ -338,7 +338,7 @@ class UserController extends Controller
 
         //统计在线设备
         $countalive = 0;
-        $ips_array = Cache::get('ALIVE_IP_USER_' . $request->user['id']);
+        $ips_array = \App\Services\AliveIpService::getUserAlive((int)$request->user['id']);
         if ($ips_array) {
             $countalive = $ips_array['alive_ip'];
         }

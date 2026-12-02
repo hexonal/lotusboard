@@ -2,6 +2,7 @@
 
 namespace App\Protocols;
 
+use App\Protocols\Support\ServerNormalizer;
 use App\Utils\Helper;
 
 class Shadowrocket
@@ -18,17 +19,30 @@ class Shadowrocket
 
     public function handle()
     {
-        // list=1 保留旧的纯节点列表行为,供已导入的客户端和外部引用回退
-        if ((string)request()->query('list') === '1') {
+        // list=1 保留纯节点列表行为，供已导入的客户端和外部引用回退
+        if (function_exists('request') && (string)request()->query('list') === '1') {
             return $this->buildNodeList();
         }
         return $this->buildConf();
     }
 
+    public static function isSupported(array $server): bool
+    {
+        $server = ServerNormalizer::normalize($server);
+        if (ServerNormalizer::isXmc($server)) {
+            return false;
+        }
+        if (($server['type'] ?? '') === 'hysteria' && (int)($server['version'] ?? 1) !== 2) {
+            return false;
+        }
+        if (($server['type'] ?? '') === 'anytls' && ServerNormalizer::isReality($server)) {
+            return false;
+        }
+        return true;
+    }
+
     /**
      * 下发 Shadowrocket 的 .conf 配置(Surge 风格,含 [Rule] 分流规则)。
-     * 只给节点不给规则时,客户端「全局路由=配置」下无规则可用,
-     * 流量会按本地默认规则直连,表现为「节点能连通但打不开 Google」。
      */
     private function buildConf()
     {
@@ -40,25 +54,21 @@ class Shadowrocket
             base_path() . '/resources/rules/custom.shadowrocket.conf',
             base_path() . '/resources/rules/default.shadowrocket.conf',
         ] as $path) {
-            if (\File::exists($path)) {
+            if (file_exists($path)) {
                 $confPath = $path;
                 break;
             }
         }
-        // 模板缺失时退回节点列表,宁可没有规则也不能让订阅开天窗
         if ($confPath === null) {
             return $this->buildNodeList();
         }
 
-        header("subscription-userinfo: upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}");
-        header('profile-update-interval: 24');
-        header("content-disposition:attachment;filename*=UTF-8''" . rawurlencode($appName) . ".conf");
-
         $proxies = '';
         $proxyGroup = '';
-        foreach ($this->servers as $item) {
-            if (($item['type'] ?? null) === 'v2node' && isset($item['protocol'])) {
-                $item['type'] = $item['protocol'];
+        foreach ($this->servers as $rawItem) {
+            $item = ServerNormalizer::normalize($rawItem);
+            if (!self::isSupported($item)) {
+                continue;
             }
             switch ($item['type']) {
                 case 'vless':
@@ -74,8 +84,14 @@ class Shadowrocket
                     $line = Surge::buildShadowsocks($user['uuid'], $item);
                     break;
                 case 'hysteria':
-                    // Shadowrocket 只支持 hysteria2
-                    $line = (int)($item['version'] ?? 0) === 2 ? Surge::buildHysteria($user['uuid'], $item) : '';
+                case 'hysteria2':
+                    $line = self::buildHysteria2($user['uuid'], $item);
+                    break;
+                case 'tuic':
+                    $line = self::buildTuic($user['uuid'], $item);
+                    break;
+                case 'anytls':
+                    $line = self::buildAnyTLS($user['uuid'], $item);
                     break;
                 default:
                     $line = '';
@@ -86,45 +102,70 @@ class Shadowrocket
         }
 
         $config = file_get_contents($confPath);
-        $config = str_replace('$subs_link', Helper::getSubscribeUrl($user['token']), $config);
-        // HTTP_HOST 可能带端口,而 DOMAIN 规则不接受端口,这里只取主机名
-        $config = str_replace('$subs_domain', explode(':', $_SERVER['HTTP_HOST'] ?? '')[0], $config);
+        $subsUrl = Helper::getSubscribeUrl($user['token']);
+        $proxyGroupStr = rtrim($proxyGroup, ', ');
+        if ($proxyGroupStr === '') {
+            $proxyGroupStr = 'DIRECT';
+        }
+        $config = str_replace('$subs_link', $subsUrl, $config);
+        $config = str_replace('$subs_domain', ServerNormalizer::subscriptionDomain($subsUrl), $config);
         $config = str_replace('$proxies', rtrim($proxies), $config);
-        $config = str_replace('$proxy_group', rtrim($proxyGroup, ', '), $config);
+        $config = str_replace('$proxy_group', $proxyGroupStr, $config);
         $config = str_replace('$app_name', $appName, $config);
-        return $config;
+
+        return ServerNormalizer::makeResponse($config, 'text/plain; charset=utf-8', $user, $appName, [
+            'Content-Disposition' => "attachment;filename*=UTF-8''" . rawurlencode($appName) . '.conf',
+        ]);
     }
 
     /**
-     * 拼 [Proxy] 段的 vless 行。
-     * uuid 用 username= —— 与本仓库 Surge::buildVmess 的写法一致;
-     * REALITY 的 pbk/sid/fp 与 vless:// 分享链接同名。
+     * 拼 [Proxy] 段的 VLESS 行（支持 TLS / REALITY / pqv / spx / Encryption / ECH / WS / gRPC / XHTTP / HTTPUpgrade）。
      */
     public static function buildVless($uuid, $server)
     {
-        $tlsSettings = $server['tls_settings'] ?? ($server['tlsSettings'] ?? []);
+        $server = ServerNormalizer::normalize($server);
         $config = [
             "{$server['name']}=vless",
             "{$server['host']}",
-            "{$server['port']}",
+            (string)ServerNormalizer::firstPort($server),
             "username={$uuid}",
         ];
 
-        if ($server['tls']) {
+        $tlsMode = ServerNormalizer::tlsMode($server);
+        if ($tlsMode > 0) {
             $config[] = 'tls=true';
-            $sni = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
-            if ($sni !== '') $config[] = "sni={$sni}";
-            if ((int)$server['tls'] === 2) {
+            $sni = ServerNormalizer::serverName($server);
+            if ($sni !== '') {
+                $config[] = "sni={$sni}";
+            }
+            if ($tlsMode === 2) {
                 $config[] = 'security=reality';
-                $pbk = $tlsSettings['public_key'] ?? $tlsSettings['publicKey'] ?? '';
-                $sid = $tlsSettings['short_id'] ?? $tlsSettings['shortId'] ?? '';
+                $pbk = ServerNormalizer::publicKey($server);
+                $sid = ServerNormalizer::shortId($server);
+                $spx = ServerNormalizer::spiderX($server);
+                $pqv = ServerNormalizer::mldsa65Verify($server);
                 if ($pbk !== '') $config[] = "pbk={$pbk}";
                 if ($sid !== '') $config[] = "sid={$sid}";
-                $config[] = 'fp=' . ($tlsSettings['fingerprint'] ?? 'chrome');
+                if ($spx !== '') $config[] = "spx={$spx}";
+                if ($pqv !== '') $config[] = "pqv={$pqv}";
+                $config[] = 'fp=' . ServerNormalizer::fingerprint($server, 'chrome');
             } else {
-                // REALITY 不允许 insecure,其余 tls 模式沿用节点设置
-                $allowInsecure = (int)($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0);
-                $config[] = 'skip-cert-verify=' . ($allowInsecure ? 'true' : 'false');
+                $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+            }
+        }
+
+        $encryption = ServerNormalizer::vlessEncryptionString($server);
+        if ($encryption !== null) {
+            $config[] = "encryption={$encryption}";
+        }
+
+        $echMode = ServerNormalizer::echMode($server);
+        if ($echMode === 'cloudflare') {
+            $config[] = 'ech=cloudflare-ech.com+https://doh.pub/dns-query';
+        } elseif ($echMode === 'custom') {
+            $echB64 = ServerNormalizer::echConfigBase64($server);
+            if ($echB64 !== null) {
+                $config[] = "ech={$echB64}";
             }
         }
 
@@ -132,17 +173,44 @@ class Shadowrocket
             $config[] = "flow={$server['flow']}";
         }
 
-        $networkSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-        if ($server['network'] === 'ws') {
+        $network = (string)($server['network'] ?? 'tcp');
+        $ns = $server['network_settings'];
+        if ($network === 'ws') {
             $config[] = 'ws=true';
-            if (!empty($networkSettings['path']))
-                $config[] = "ws-path={$networkSettings['path']}";
-            if (!empty($networkSettings['headers']['Host']))
-                $config[] = "ws-headers=Host:{$networkSettings['headers']['Host']}";
-        } elseif ($server['network'] === 'grpc') {
+            if (!empty($ns['path'])) {
+                $config[] = "ws-path={$ns['path']}";
+            }
+            if (!empty($ns['headers']['Host'])) {
+                $config[] = "ws-headers=Host:{$ns['headers']['Host']}";
+            }
+        } elseif ($network === 'grpc') {
             $config[] = 'grpc=true';
-            if (!empty($networkSettings['serviceName']))
-                $config[] = "grpc-service-name={$networkSettings['serviceName']}";
+            if (!empty($ns['serviceName'])) {
+                $config[] = "grpc-service-name={$ns['serviceName']}";
+            }
+        } elseif ($network === 'xhttp') {
+            $config[] = 'obfs=xhttp';
+            if (!empty($ns['host'])) {
+                $config[] = "obfsParam={$ns['host']}";
+            }
+            if (!empty($ns['path'])) {
+                $config[] = "path={$ns['path']}";
+            }
+            if (!empty($ns['mode'])) {
+                $config[] = "mode={$ns['mode']}";
+            }
+            if (!empty($ns['extra'])) {
+                $config[] = 'extra=' . rawurlencode(json_encode($ns['extra'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE));
+            }
+        } elseif ($network === 'httpupgrade') {
+            $config[] = 'obfs=httpupgrade';
+            $host = $ns['host'] ?? ($ns['headers']['Host'] ?? '');
+            if ($host !== '') {
+                $config[] = "obfsParam={$host}";
+            }
+            if (!empty($ns['path'])) {
+                $config[] = "path={$ns['path']}";
+            }
         }
 
         $config[] = 'tfo=true';
@@ -150,75 +218,170 @@ class Shadowrocket
         return implode(',', $config) . "\r\n";
     }
 
+    public static function buildHysteria2($password, $server)
+    {
+        $server = ServerNormalizer::normalize($server);
+        $config = [
+            "{$server['name']}=hysteria2",
+            "{$server['host']}",
+            (string)ServerNormalizer::firstPort($server),
+            "password={$password}",
+        ];
+        $sni = ServerNormalizer::serverName($server);
+        if ($sni !== '') {
+            $config[] = "sni={$sni}";
+        }
+        $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
+        if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
+            $config[] = "obfs={$server['obfs']}";
+            $config[] = "obfs-password={$server['obfs_password']}";
+        }
+        $mport = ServerNormalizer::portHoppingRange($server);
+        if ($mport !== null) {
+            $config[] = "mport={$mport}";
+        }
+        if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
+            $config[] = "download-bandwidth={$server['up_mbps']}";
+        }
+        $config[] = 'udp-relay=true';
+        return implode(',', $config) . "\r\n";
+    }
+
+    public static function buildTuic($password, $server)
+    {
+        $server = ServerNormalizer::normalize($server);
+        $alpn = ServerNormalizer::alpn($server, ['h3'])[0];
+        $config = [
+            "{$server['name']}=tuic-v5",
+            "{$server['host']}",
+            (string)ServerNormalizer::firstPort($server),
+            "uuid={$password}",
+            "password={$password}",
+            "alpn={$alpn}",
+            'congestion-controller=' . (!empty($server['congestion_control']) ? $server['congestion_control'] : 'bbr'),
+            'udp-relay-mode=' . (!empty($server['udp_relay_mode']) ? $server['udp_relay_mode'] : 'native'),
+            'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false'),
+        ];
+        $sni = ServerNormalizer::serverName($server);
+        if ($sni !== '') {
+            $config[] = "sni={$sni}";
+        }
+        return implode(',', $config) . "\r\n";
+    }
+
+    public static function buildAnyTLS($password, $server)
+    {
+        $server = ServerNormalizer::normalize($server);
+        $config = [
+            "{$server['name']}=anytls",
+            "{$server['host']}",
+            (string)ServerNormalizer::firstPort($server),
+            "password={$password}",
+            'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false'),
+            'reuse=true',
+            'tfo=true',
+            'udp-relay=true',
+        ];
+        $sni = ServerNormalizer::serverName($server);
+        if ($sni !== '') {
+            $config[] = "sni={$sni}";
+        }
+        return implode(',', $config) . "\r\n";
+    }
+
     private function buildNodeList()
     {
         $user = $this->user;
+        $appName = config('v2board.app_name', 'V2Board');
 
         $uri = '';
-        //display remaining traffic and expire date
-        $upload = round($user['u'] / (1024*1024*1024), 2);
-        $download = round($user['d'] / (1024*1024*1024), 2);
-        $totalTraffic = round($user['transfer_enable'] / (1024*1024*1024), 2);
-        $expiredDate = date('Y-m-d', $user['expired_at']);
+        $upload = round(($user['u'] ?? 0) / (1024 * 1024 * 1024), 2);
+        $download = round(($user['d'] ?? 0) / (1024 * 1024 * 1024), 2);
+        $totalTraffic = round(($user['transfer_enable'] ?? 0) / (1024 * 1024 * 1024), 2);
+        $expiredDate = !empty($user['expired_at']) ? date('Y-m-d', $user['expired_at']) : 'Never';
         $uri .= "STATUS=🚀↑:{$upload}GB,↓:{$download}GB,TOT:{$totalTraffic}GB💡Expires:{$expiredDate}\r\n";
 
-        foreach ($this->servers as $server) {
-            if ($server['type'] === 'vmess' || ($server['type'] === 'v2node' && $server['protocol'] === 'vmess')) {
+        foreach ($this->servers as $rawServer) {
+            $server = ServerNormalizer::normalize($rawServer);
+            if (!self::isSupported($server)) {
+                continue;
+            }
+            if ($server['type'] === 'vmess') {
                 $uri .= self::buildVmessUri($user['uuid'], $server);
             } else {
-                $uri .= Helper::buildUri($this->user['uuid'], $server);
+                $uri .= Helper::buildUri($user['uuid'], $server, ['include_finalmask' => false]);
             }
         }
-        return base64_encode($uri);
+        return ServerNormalizer::makeResponse(base64_encode($uri), 'text/plain; charset=utf-8', $user, $appName);
     }
 
-    /** 节点列表模式专用:拼 vmess:// 分享链接,和 [Proxy] 段的行格式不是一回事 */
+    /** 节点列表模式专用: 拼 vmess:// 分享链接 */
     public static function buildVmessUri($uuid, $server)
     {
-        $userinfo = base64_encode('auto:' . $uuid . '@' . $server['host'] . ':' . $server['port']);
+        $server = ServerNormalizer::normalize($server);
+        $port = ServerNormalizer::firstPort($server);
+        $userinfo = base64_encode('auto:' . $uuid . '@' . Helper::formatHost($server['host']) . ':' . $port);
         $config = [
             'tfo' => 1,
             'remark' => $server['name'],
-            'alterId' => 0
+            'alterId' => 0,
         ];
-        // 提前初始化,避免后续 grpc 分支引用未定义变量
-        $tlsSettings = $server['tls_settings'] ?? ($server['tlsSettings'] ?? []);
-        if ($server['tls']) {
+        $sni = ServerNormalizer::serverName($server);
+        if (ServerNormalizer::tlsMode($server) > 0) {
             $config['tls'] = 1;
-            $config['allowInsecure'] = (int)($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0);
-            $config['peer'] = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
+            $config['allowInsecure'] = ServerNormalizer::allowInsecure($server) ? 1 : 0;
+            if ($sni !== '') {
+                $config['peer'] = $sni;
+                $config['sni'] = $sni;
+            }
+            $echMode = ServerNormalizer::echMode($server);
+            if ($echMode === 'cloudflare') {
+                $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
+            } elseif ($echMode === 'custom') {
+                $echB64 = ServerNormalizer::echConfigBase64($server);
+                if ($echB64 !== null) {
+                    $config['ech'] = $echB64;
+                }
+            }
         }
-        if ($server['network'] === 'tcp') {
-            $tcpSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-            if (isset($tcpSettings['header']['type']) && !empty($tcpSettings['header']['type']))
-                $config['obfs'] = $tcpSettings['header']['type'];
-            if (isset($tcpSettings['header']['request']['path'][0]) && !empty($tcpSettings['header']['request']['path'][0]))
-                $config['path'] = $tcpSettings['header']['request']['path'][0];
-            if (isset($tcpSettings['header']['request']['headers']['Host'][0]))
-                $config['obfsParam'] = $tcpSettings['header']['request']['headers']['Host'][0];
-        }
-        if ($server['network'] === 'ws') {
-            $config['obfs'] = "websocket";
-            $wsSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-            if (isset($wsSettings['path']) && !empty($wsSettings['path']))
-                $config['path'] = $wsSettings['path'];
-            if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host']))
-                $config['obfsParam'] = $wsSettings['headers']['Host'];
-            if (isset($wsSettings['security']))
-                $config['method'] = $wsSettings['security'];
-        }
-        if ($server['network'] === 'grpc') {
-            $config['obfs'] = "grpc";
-            $grpcSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-            if (isset($grpcSettings['serviceName']) && !empty($grpcSettings['serviceName']))
-                $config['path'] = $grpcSettings['serviceName'];
-            $sni = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
+
+        $network = (string)($server['network'] ?? 'tcp');
+        $ns = $server['network_settings'];
+
+        if ($network === 'tcp') {
+            if (!empty($ns['header']['type'])) {
+                $config['obfs'] = $ns['header']['type'];
+            }
+            if (!empty($ns['header']['request']['path'][0])) {
+                $config['path'] = $ns['header']['request']['path'][0];
+            }
+            if (isset($ns['header']['request']['headers']['Host'][0])) {
+                $config['obfsParam'] = $ns['header']['request']['headers']['Host'][0];
+            }
+        } elseif ($network === 'ws') {
+            $config['obfs'] = 'websocket';
+            if (!empty($ns['path'])) $config['path'] = $ns['path'];
+            if (!empty($ns['headers']['Host'])) $config['obfsParam'] = $ns['headers']['Host'];
+            if (isset($ns['security'])) $config['method'] = $ns['security'];
+        } elseif ($network === 'grpc') {
+            $config['obfs'] = 'grpc';
+            if (!empty($ns['serviceName'])) $config['path'] = $ns['serviceName'];
             $config['host'] = $sni !== '' ? $sni : $server['host'];
+        } elseif ($network === 'httpupgrade') {
+            $config['obfs'] = 'httpupgrade';
+            if (!empty($ns['path'])) $config['path'] = $ns['path'];
+            $host = $ns['host'] ?? ($ns['headers']['Host'] ?? '');
+            if ($host !== '') $config['obfsParam'] = $host;
+        } elseif ($network === 'xhttp') {
+            $config['obfs'] = 'xhttp';
+            if (!empty($ns['path'])) $config['path'] = $ns['path'];
+            if (!empty($ns['host'])) $config['obfsParam'] = $ns['host'];
+            if (!empty($ns['mode'])) $config['mode'] = $ns['mode'];
+            if (!empty($ns['extra'])) {
+                $config['extra'] = json_encode($ns['extra'], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+            }
         }
         $query = http_build_query($config, '', '&', PHP_QUERY_RFC3986);
-        $uri = "vmess://{$userinfo}?{$query}";
-        $uri .= "\r\n";
-        return $uri;
+        return "vmess://{$userinfo}?{$query}\r\n";
     }
-
 }

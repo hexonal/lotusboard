@@ -1,7 +1,8 @@
 <?php
+
 namespace App\Protocols\Singbox;
 
-use App\Utils\Helper;
+use App\Protocols\Support\ServerNormalizer;
 
 class SingboxOld
 {
@@ -10,7 +11,7 @@ class SingboxOld
     private $user;
     private $config;
 
-    public function __construct($user, $servers, array $options = null)
+    public function __construct($user, $servers, ?array $options = null)
     {
         $this->user = $user;
         $this->servers = $servers;
@@ -23,14 +24,14 @@ class SingboxOld
         $proxies = $this->buildProxies();
         $outbounds = $this->addProxies($proxies);
         $this->config['outbounds'] = $outbounds;
-        $user = $this->user;
 
-        return response(json_encode($this->config, JSON_UNESCAPED_SLASHES), 200)
-            ->header('Content-Type', 'application/json')
-            ->header('subscription-userinfo', "upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}")
-            ->header('profile-update-interval', '24')
-            ->header('Profile-Title', 'base64:' . base64_encode($appName))
-            ->header('Content-Disposition', 'attachment; filename="' . $appName . '"');
+        return ServerNormalizer::makeResponse(
+            json_encode($this->config, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE),
+            'application/json',
+            $this->user,
+            $appName,
+            ['Content-Disposition' => 'attachment; filename="' . $appName . '"']
+        );
     }
 
     protected function loadConfig()
@@ -45,134 +46,160 @@ class SingboxOld
     protected function buildProxies()
     {
         $proxies = [];
-    
-        foreach ($this->servers as $item) {
-            if ($item['type'] === 'v2node') {
-                $item['type'] = $item['protocol'];
+
+        foreach ($this->servers as $rawItem) {
+            $item = ServerNormalizer::normalize($rawItem);
+            if (!Singbox::isSupported($item)) {
+                continue;
             }
-            if ($item['type'] === 'shadowsocks') {
-                $ssConfig = $this->buildShadowsocks($this->user['uuid'], $item);
-                $proxies[] = $ssConfig;
-            }
-            if ($item['type'] === 'trojan') {
-                $trojanConfig = $this->buildTrojan($this->user['uuid'], $item);
-                $proxies[] = $trojanConfig;
-            }
-            if ($item['type'] === 'vmess') {
-                $vmessConfig = $this->buildVmess($this->user['uuid'], $item);
-                $proxies[] = $vmessConfig;
-            }
-            if ($item['type'] === 'vless') {
-                $vlessConfig = $this->buildVless($this->user['uuid'], $item);
-                $proxies[] = $vlessConfig;
-            }
-            if ($item['type'] === 'tuic') {
-                $tuicConfig = $this->buildTuic($this->user['uuid'], $item);
-                $proxies[] = $tuicConfig;
-            }
-            if ($item['type'] === 'hysteria') {
-                $hysteriaConfig = $this->buildHysteria($this->user['uuid'], $item, $this->user);
-                $proxies[] = $hysteriaConfig;
-            }
-            if ($item['type'] === 'hysteria2') {
-                $hysteriaConfig = $this->buildHysteria2($this->user['uuid'], $item, $this->user);
-                $proxies[] = $hysteriaConfig;
+            switch ($item['type']) {
+                case 'shadowsocks':
+                    $proxies[] = $this->buildShadowsocks($this->user['uuid'], $item);
+                    break;
+                case 'trojan':
+                    $proxies[] = $this->buildTrojan($this->user['uuid'], $item);
+                    break;
+                case 'vmess':
+                    $proxies[] = $this->buildVmess($this->user['uuid'], $item);
+                    break;
+                case 'vless':
+                    $proxies[] = $this->buildVless($this->user['uuid'], $item);
+                    break;
+                case 'tuic':
+                    $proxies[] = $this->buildTuic($this->user['uuid'], $item);
+                    break;
+                case 'hysteria':
+                    $proxies[] = $this->buildHysteria($this->user['uuid'], $item, $this->user);
+                    break;
+                case 'hysteria2':
+                    $proxies[] = $this->buildHysteria2($this->user['uuid'], $item);
+                    break;
             }
         }
-    
+
         return $proxies;
     }
 
     protected function addProxies($proxies)
     {
+        $tags = array_column($proxies, 'tag');
         foreach ($this->config['outbounds'] as &$outbound) {
-            if (($outbound['type'] === 'selector' && $outbound['tag'] === '节点选择') || ($outbound['type'] === 'urltest' && $outbound['tag'] === '自动选择') || ($outbound['type'] === 'selector' && strpos($outbound['tag'], '#') === 0 )) {
-                array_push($outbound['outbounds'], ...array_column($proxies, 'tag'));
+            if (($outbound['type'] === 'selector' && $outbound['tag'] === '节点选择')
+                || ($outbound['type'] === 'urltest' && $outbound['tag'] === '自动选择')
+                || ($outbound['type'] === 'selector' && strpos($outbound['tag'], '#') === 0)
+            ) {
+                if (!empty($tags)) {
+                    array_push($outbound['outbounds'], ...$tags);
+                } elseif (empty($outbound['outbounds'])) {
+                    $outbound['outbounds'][] = 'direct';
+                }
             }
         }
         unset($outbound);
-        $outbounds = array_merge($this->config['outbounds'], $proxies);
-        return $outbounds;
+        return array_merge($this->config['outbounds'], $proxies);
+    }
+
+    protected function buildTransport(array $server): ?array
+    {
+        $network = (string)($server['network'] ?? 'tcp');
+        $ns = $server['network_settings'];
+
+        if ($network === 'tcp') {
+            if (($ns['header']['type'] ?? '') === 'http') {
+                $t = ['type' => 'http'];
+                if (isset($ns['header']['request']['headers']['Host'])) {
+                    $t['host'] = $ns['header']['request']['headers']['Host'];
+                }
+                if (isset($ns['header']['request']['path'][0])) {
+                    $t['path'] = $ns['header']['request']['path'][0];
+                }
+                return $t;
+            }
+            return null;
+        }
+        if ($network === 'ws') {
+            $t = [
+                'type' => 'ws',
+                'path' => !empty($ns['path']) ? $ns['path'] : '/',
+                'max_early_data' => 2048,
+                'early_data_header_name' => 'Sec-WebSocket-Protocol',
+            ];
+            if (!empty($ns['headers']['Host'])) {
+                $t['headers'] = ['Host' => [$ns['headers']['Host']]];
+            }
+            return $t;
+        }
+        if ($network === 'httpupgrade') {
+            $t = [
+                'type' => 'httpupgrade',
+                'path' => !empty($ns['path']) ? $ns['path'] : '/',
+            ];
+            $host = $ns['host'] ?? ($ns['headers']['Host'] ?? '');
+            if ($host !== '') {
+                $t['host'] = $host;
+            }
+            return $t;
+        }
+        if ($network === 'grpc') {
+            $t = ['type' => 'grpc'];
+            if (isset($ns['serviceName']) && $ns['serviceName'] !== '') {
+                $t['service_name'] = $ns['serviceName'];
+            }
+            return $t;
+        }
+        return null;
     }
 
     protected function buildShadowsocks($password, $server)
     {
-        if (strpos($server['cipher'], '2022-blake3') !== false) {
-            $length = $server['cipher'] === '2022-blake3-aes-128-gcm' ? 16 : 32;
-            $serverKey = Helper::getServerKey($server['created_at'], $length);
-            $userKey = Helper::uuidToBase64($password, $length);
-            $password = "{$serverKey}:{$userKey}";
-        }
-        $array = [];
-        $array['tag'] = $server['name'];
-        $array['type'] = 'shadowsocks';
-        $array['server'] = $server['host'];
-        $array['server_port'] = $server['port'];
-        $array['method'] = $server['cipher'];
-        $array['password'] = $password;
-        if (isset($server['obfs']) && $server['obfs'] === 'http') {
+        $server = ServerNormalizer::normalize($server);
+        $array = [
+            'tag' => $server['name'],
+            'type' => 'shadowsocks',
+            'server' => $server['host'],
+            'server_port' => ServerNormalizer::firstPort($server),
+            'method' => $server['cipher'],
+            'password' => ServerNormalizer::ss2022Password((string)$password, $server),
+        ];
+        $httpObfs = ServerNormalizer::ssHttpObfs($server);
+        if ($httpObfs !== null) {
             $array['plugin'] = 'obfs-local';
-            $plugin_opts_parts = [];
-            $plugin_opts_parts[] = "obfs=" . $server['obfs'];
-            if (isset($server['obfs-host'])) {
-                $plugin_opts_parts[] = "obfs-host=" . $server['obfs-host'];
+            $parts = ['obfs=http'];
+            if ($httpObfs['host'] !== '') {
+                $parts[] = 'obfs-host=' . $httpObfs['host'];
             }
-            if (isset($server['obfs-path'])) {
-                $plugin_opts_parts[] = "path=" . $server['obfs-path'];
+            if ($httpObfs['path'] !== '') {
+                $parts[] = 'path=' . $httpObfs['path'];
             }
-            $array['plugin_opts'] = implode(';', $plugin_opts_parts);
-        } else if ((($server['network'] ?? null) == 'http') && isset($server['network_settings']['Host'])) {
-            $array['plugin'] = 'obfs-local';
-            $plugin_opts_parts = [];
-            $plugin_opts_parts[] = "obfs=http";
-            $networkSettings = $server['network_settings'];
-            $plugin_opts_parts[] = "obfs-host=" . $networkSettings['Host'];
-            $plugin_opts_parts[] = "path=" . ($networkSettings['path'] ?? '/');
-
-            $array['plugin_opts'] = implode(';', $plugin_opts_parts);
+            $array['plugin_opts'] = implode(';', $parts);
         }
         return $array;
     }
 
-
     protected function buildVmess($uuid, $server)
     {
-        $array = [];
-        $array['tag'] = $server['name'];
-        $array['type'] = 'vmess';
-        $array['server'] = $server['host'];
-        $array['server_port'] = $server['port'];
-        $array['uuid'] = $uuid;
-        $array['security'] = 'auto';
-        $array['alter_id'] = 0;
-        $array['transport']= [];
+        $server = ServerNormalizer::normalize($server);
+        $array = [
+            'tag' => $server['name'],
+            'type' => 'vmess',
+            'server' => $server['host'],
+            'server_port' => ServerNormalizer::firstPort($server),
+            'uuid' => $uuid,
+            'security' => !empty($server['network_settings']['security']) ? $server['network_settings']['security'] : 'auto',
+            'alter_id' => 0,
+        ];
 
-        if ($server['tls']) {
-            $tlsConfig = [];
-            $tlsConfig['enabled'] = true;
-            $tlsSettings = $server['tls_settings'] ?? $server['tlsSettings'] ?? [];
-            $tlsConfig['insecure'] = $config['allowInsecure'] = ((int)($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0)) == 1 ? true : false;
-            $tlsConfig['server_name'] = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
-            $array['tls'] = $tlsConfig;
+        if (ServerNormalizer::tlsMode($server) > 0) {
+            $array['tls'] = [
+                'enabled' => true,
+                'insecure' => ServerNormalizer::allowInsecure($server),
+                'server_name' => ServerNormalizer::serverName($server),
+            ];
         }
-        if ($server['network'] === 'tcp') {
-            $tcpSettings = $server['networkSettings'] ?? ($server['network_settings'] ?? []);
-            if (isset($tcpSettings['header']['type']) && $tcpSettings['header']['type'] == 'http') $array['transport']['type'] = $tcpSettings['header']['type'];
-            if (isset($tcpSettings['header']['request']['headers']['Host'])) $array['transport']['host'] = $tcpSettings['header']['request']['headers']['Host'];
-            if (isset($tcpSettings['header']['request']['path'][0])) $array['transport']['path'] = $tcpSettings['header']['request']['path'][0];
-        }
-        if ($server['network'] === 'ws') {
-            $array['transport']['type'] ='ws';
-            $wsSettings = $server['networkSettings'] ?? ($server['network_settings'] ?? []);
-            $array['transport']['path'] = $wsSettings['path'] ?? '/';
-            if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host'])) $array['transport']['headers'] = ['Host' => array($wsSettings['headers']['Host'])];
-            $array['transport']['max_early_data'] = 2048;
-            $array['transport']['early_data_header_name'] = 'Sec-WebSocket-Protocol';
-        }
-        if ($server['network'] === 'grpc') {
-            $array['transport']['type'] ='grpc';
-            $grpcSettings = $server['networkSettings'] ?? ($server['network_settings'] ?? []);
-            if (isset($grpcSettings['serviceName'])) $array['transport']['service_name'] = $grpcSettings['serviceName'];
+
+        $transport = $this->buildTransport($server);
+        if ($transport !== null) {
+            $array['transport'] = $transport;
         }
 
         return $array;
@@ -180,202 +207,145 @@ class SingboxOld
 
     protected function buildVless($password, $server)
     {
+        $server = ServerNormalizer::normalize($server);
         $array = [
-            "type" => "vless",
-            "tag" => $server['name'],
-            "server" => $server['host'],
-            "server_port" => $server['port'],
-            "uuid" => $password,
-            "packet_encoding" => "xudp"
+            'type' => 'vless',
+            'tag' => $server['name'],
+            'server' => $server['host'],
+            'server_port' => ServerNormalizer::firstPort($server),
+            'uuid' => $password,
+            'packet_encoding' => 'xudp',
         ];
 
-        $tlsSettings = $server['tls_settings'] ?? [];
+        if (!empty($server['flow'])) {
+            $array['flow'] = $server['flow'];
+        }
 
-        if ($server['tls']) {
-            $tlsConfig = [];
-            $tlsConfig['enabled'] = true;
-            $array['flow'] = !empty($server['flow']) ? $server['flow'] : "";
-            $tlsSettings = $server['tls_settings'] ?? [];
-            if ($server['tls_settings']) {
-                $tlsConfig['insecure'] = ($tlsSettings['allow_insecure'] ?? 0) == 1 ? true : false;
-                $tlsConfig['server_name'] = $tlsSettings['server_name'] ?? null;
-                if ($server['tls'] == 2) {
-                    $tlsConfig['reality'] = [
-                        'enabled' => true,
-                        'public_key' => $tlsSettings['public_key'],
-                        'short_id' => $tlsSettings['short_id']
-                    ];
-                }
-                $fingerprints = $tlsSettings['fingerprint'] ?? 'chrome';
-                $tlsConfig['utls'] = [
-                    "enabled" => true,
-                    "fingerprint" => $fingerprints
+        $tlsMode = ServerNormalizer::tlsMode($server);
+        if ($tlsMode > 0) {
+            $tlsConfig = [
+                'enabled' => true,
+                'server_name' => ServerNormalizer::serverName($server),
+                'utls' => [
+                    'enabled' => true,
+                    'fingerprint' => ServerNormalizer::fingerprint($server, 'chrome'),
+                ],
+            ];
+            if ($tlsMode === 2) {
+                $tlsConfig['reality'] = [
+                    'enabled' => true,
+                    'public_key' => ServerNormalizer::publicKey($server),
+                    'short_id' => ServerNormalizer::shortId($server),
                 ];
+            } else {
+                $tlsConfig['insecure'] = ServerNormalizer::allowInsecure($server);
             }
             $array['tls'] = $tlsConfig;
         }
 
-        if ($server['network'] === 'tcp') {
-            $tcpSettings = $server['network_settings'];
-            if (isset($tcpSettings['header']['type']) && $tcpSettings['header']['type'] == 'http') $array['transport']['type'] = $tcpSettings['header']['type'];
-            if (isset($tcpSettings['header']['request']['headers']['Host'])) $array['transport']['host'] = $tcpSettings['header']['request']['headers']['Host'];
-            if (isset($tcpSettings['header']['request']['path'][0])) $array['transport']['path'] = $tcpSettings['header']['request']['path'][0];
-        }
-        if ($server['network'] === 'ws') {
-            $array['transport']['type'] ='ws';
-            if ($server['network_settings']) {
-                $wsSettings = $server['network_settings'];
-                if (isset($wsSettings['path']) && !empty($wsSettings['path'])) $array['transport']['path'] = $wsSettings['path'];
-                if (isset($wsSettings['headers']['Host']) && !empty($wsSettings['headers']['Host'])) $array['transport']['headers'] = ['Host' => array($wsSettings['headers']['Host'])];
-                $array['transport']['max_early_data'] = 2048;
-                $array['transport']['early_data_header_name'] = 'Sec-WebSocket-Protocol';
-            }
-        }
-        if ($server['network'] === 'grpc') {
-            $array['transport']['type'] ='grpc';
-            if ($server['network_settings']) {
-                $grpcSettings = $server['network_settings'];
-                if (isset($grpcSettings['serviceName'])) $array['transport']['service_name'] = $grpcSettings['serviceName'];
-            }
+        $transport = $this->buildTransport($server);
+        if ($transport !== null) {
+            $array['transport'] = $transport;
         }
 
         return $array;
     }
 
-    protected function buildTrojan($password, $server) 
+    protected function buildTrojan($password, $server)
     {
-        $array = [];
-        $array['tag'] = $server['name'];
-        $array['type'] = 'trojan';
-        $array['server'] = $server['host'];
-        $array['server_port'] = $server['port'];
-        $array['password'] = $password;
-
-        $tlsSettings = $server['tls_settings'] ?? [];
-        $array['tls'] = [
-            'enabled' => true,
-            'insecure' => ($server['allow_insecure'] ?? ($tlsSettings['allow_insecure'] ?? 0)) == 1 ? true : false,
-            'server_name' => $server['server_name'] ?? ($tlsSettings['server_name'] ?? '')
+        $server = ServerNormalizer::normalize($server);
+        $array = [
+            'tag' => $server['name'],
+            'type' => 'trojan',
+            'server' => $server['host'],
+            'server_port' => ServerNormalizer::firstPort($server),
+            'password' => $password,
+            'tls' => [
+                'enabled' => true,
+                'insecure' => ServerNormalizer::allowInsecure($server),
+                'server_name' => ServerNormalizer::serverName($server),
+            ],
         ];
 
-        if(isset($server['network']) && in_array($server['network'], ["grpc", "ws"])){
-            $array['transport']['type'] = $server['network'];
-            // grpc配置
-            if($server['network'] === "grpc" && isset($server['network_settings']['serviceName'])) {
-                $array['transport']['service_name'] = $server['network_settings']['serviceName'];
-            }
-            // ws配置
-            if($server['network'] === "ws") {
-                $array['transport']['path'] = $server['network_settings']['path'] ?? '/';
-                if(isset($server['network_settings']['headers']['Host'])){
-                    $array['transport']['headers'] = ['Host' => array($server['network_settings']['headers']['Host'])];
-                }
-                $array['transport']['max_early_data'] = 2048;
-                $array['transport']['early_data_header_name'] = 'Sec-WebSocket-Protocol';
-            }
-        };
+        $transport = $this->buildTransport($server);
+        if ($transport !== null) {
+            $array['transport'] = $transport;
+        }
 
         return $array;
     }
 
     protected function buildTuic($password, $server)
     {
-        $array = [];
-        $array['tag'] = $server['name'];
-        $array['type'] = 'tuic';
-        $array['server'] = $server['host'];
-        $array['server_port'] = $server['port'];
-        $array['uuid'] = $password;
-        $array['password'] = $password;
-        $array['congestion_control'] = $server['congestion_control'] ?? 'cubic';
-        $array['udp_relay_mode'] = $server['udp_relay_mode'] ?? 'native';
-        $array['zero_rtt_handshake'] = $server['zero_rtt_handshake'] ? true : false;
-
-        $tlsSettings = $server['tls_settings'] ?? [];
-        $array['tls'] = [
-            'enabled' => true,
-            'insecure' => ($server['insecure'] ?? ($tlsSettings['allow_insecure'] ?? 0)) == 1 ? true : false,
-            'alpn' => ['h3'],
-            'disable_sni' => $server['disable_sni'] ? true : false,
+        $server = ServerNormalizer::normalize($server);
+        return [
+            'tag' => $server['name'],
+            'type' => 'tuic',
+            'server' => $server['host'],
+            'server_port' => ServerNormalizer::firstPort($server),
+            'uuid' => $password,
+            'password' => $password,
+            'congestion_control' => !empty($server['congestion_control']) ? $server['congestion_control'] : 'bbr',
+            'udp_relay_mode' => !empty($server['udp_relay_mode']) ? $server['udp_relay_mode'] : 'native',
+            'zero_rtt_handshake' => !empty($server['zero_rtt_handshake']),
+            'tls' => [
+                'enabled' => true,
+                'insecure' => ServerNormalizer::allowInsecure($server),
+                'alpn' => ServerNormalizer::alpn($server, ['h3']),
+                'disable_sni' => !empty($server['disable_sni']),
+                'server_name' => ServerNormalizer::serverName($server),
+            ],
         ];
-        $array['tls']['server_name'] = $server['server_name'] ?? ($tlsSettings['server_name'] ?? '');
-
-        return $array;
     }
 
     protected function buildHysteria($password, $server, $user)
     {
-        $parts = explode(",",$server['port']);
-        $firstPart = $parts[0];
-        if (strpos($firstPart, '-') !== false) {
-            $range = explode('-', $firstPart);
-            $firstPort = $range[0];
-        } else {
-            $firstPort = $firstPart;
+        $server = ServerNormalizer::normalize($server);
+        if ((int)($server['version'] ?? 1) === 2) {
+            return $this->buildHysteria2($password, $server);
         }
 
         $array = [
+            'tag' => $server['name'],
+            'type' => 'hysteria',
             'server' => $server['host'],
-            'server_port' => (int)$firstPort,
+            'server_port' => ServerNormalizer::firstPort($server),
+            'auth_str' => $password,
+            'up_mbps' => !empty($user['speed_limit']) ? min($server['down_mbps'], $user['speed_limit']) : ($server['down_mbps'] ?? 0),
+            'down_mbps' => !empty($user['speed_limit']) ? min($server['up_mbps'], $user['speed_limit']) : ($server['up_mbps'] ?? 0),
+            'disable_mtu_discovery' => true,
             'tls' => [
                 'enabled' => true,
-                'insecure' => $server['insecure'] ? true : false,
-                'server_name' => $server['server_name']
-            ]
+                'insecure' => ServerNormalizer::allowInsecure($server),
+                'server_name' => ServerNormalizer::serverName($server),
+            ],
         ];
-
-        if (is_null($server['version']) || $server['version'] == 1) {
-            $array['auth_str'] = $password;
-            $array['tag'] = $server['name'];
-            $array['type'] = 'hysteria';
-            $array['up_mbps'] = $user->speed_limit ? min($server['down_mbps'], $user->speed_limit) : $server['down_mbps'];
-            $array['down_mbps'] = $user->speed_limit ? min($server['up_mbps'], $user->speed_limit) : $server['up_mbps'];
-            if (isset($server['obfs']) && isset($server['obfs_password'])) {
-                $array['obfs'] = $server['obfs_password'];
-            }
-
-            $array['disable_mtu_discovery'] = true;
-
-        } elseif ($server['version'] == 2) {
-            $array['password'] = $password;
-            $array['tag'] = $server['name'];
-            $array['type'] = 'hysteria2';
-
-            if (isset($server['obfs'])) {
-                $array['obfs']['type'] = $server['obfs'];
-                $array['obfs']['password'] = $server['obfs_password'];
-            }
+        if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
+            $array['obfs'] = $server['obfs_password'];
         }
-
         return $array;
     }
 
-    protected function buildHysteria2($password, $server, $user)
+    protected function buildHysteria2($password, $server)
     {
-        $parts = explode(",",$server['port']);
-        $firstPart = $parts[0];
-        if (strpos($firstPart, '-') !== false) {
-            $range = explode('-', $firstPart);
-            $firstPort = $range[0];
-        } else {
-            $firstPort = $firstPart;
-        }
-        $tlsSettings = $server['tls_settings'] ?? [];
+        $server = ServerNormalizer::normalize($server);
         $array = [
+            'tag' => $server['name'],
+            'type' => 'hysteria2',
             'server' => $server['host'],
-            'server_port' => (int)$firstPort,
+            'server_port' => ServerNormalizer::firstPort($server),
+            'password' => $password,
             'tls' => [
                 'enabled' => true,
-                'insecure' => ($tlsSettings['allow_insecure'] ?? 0) == 1 ? true : false,
-                'server_name' => $tlsSettings['server_name'] ?? ''
+                'insecure' => ServerNormalizer::allowInsecure($server),
+                'server_name' => ServerNormalizer::serverName($server),
             ],
-            'password' => $password,
-            'tag' => $server['name'],
-            'type' => 'hysteria2'
         ];
-        if (isset($server['obfs'])) {
-            $array['obfs']['type'] = $server['obfs'];
-            $array['obfs']['password'] = $server['obfs_password'];
+        if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
+            $array['obfs'] = [
+                'type' => $server['obfs'],
+                'password' => $server['obfs_password'],
+            ];
         }
         return $array;
     }

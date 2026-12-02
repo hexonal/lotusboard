@@ -2,7 +2,7 @@
 
 namespace App\Protocols;
 
-use phpDocumentor\Reflection\Types\Self_;
+use App\Protocols\Support\ServerNormalizer;
 use Symfony\Component\Yaml\Yaml;
 
 class Clash
@@ -22,13 +22,9 @@ class Clash
         $servers = $this->servers;
         $user = $this->user;
         $appName = config('v2board.app_name', 'V2Board');
-        header("subscription-userinfo: upload={$user['u']}; download={$user['d']}; total={$user['transfer_enable']}; expire={$user['expired_at']}");
-        header('profile-update-interval: 24');
-        header("content-disposition:attachment;filename*=UTF-8''".rawurlencode($appName));
-        header("profile-web-page-url:" . config('v2board.app_url'));
         $defaultConfig = base_path() . '/resources/rules/default.clash.yaml';
         $customConfig = base_path() . '/resources/rules/custom.clash.yaml';
-        if (\File::exists($customConfig)) {
+        if (file_exists($customConfig)) {
             $config = Yaml::parseFile($customConfig);
         } else {
             $config = Yaml::parseFile($defaultConfig);
@@ -36,32 +32,39 @@ class Clash
         $proxy = [];
         $proxies = [];
 
-        foreach ($servers as $item) {
-            if ($item['type'] === 'v2node') {
-                $item['type'] = $item['protocol'];
+        foreach ($servers as $rawItem) {
+            $item = ServerNormalizer::normalize($rawItem);
+            if (ServerNormalizer::isXmc($item)) {
+                continue;
             }
+            $network = (string)($item['network'] ?? 'tcp');
+            if (in_array($network, ['httpupgrade', 'xhttp'], true)) {
+                continue;
+            }
+            if (ServerNormalizer::echMode($item) !== null) {
+                continue;
+            }
+
             if ($item['type'] === 'shadowsocks'
                 && in_array($item['cipher'], [
                     'aes-128-gcm',
                     'aes-192-gcm',
                     'aes-256-gcm',
-                    'chacha20-ietf-poly1305'
-                ])
+                    'chacha20-ietf-poly1305',
+                ], true)
             ) {
-                array_push($proxy, self::buildShadowsocks($user['uuid'], $item));
-                array_push($proxies, $item['name']);
-            }
-            if ($item['type'] === 'vmess') {
-                array_push($proxy, self::buildVmess($user['uuid'], $item));
-                array_push($proxies, $item['name']);
-            }
-            if ($item['type'] === 'trojan') {
-                array_push($proxy, self::buildTrojan($user['uuid'], $item));
-                array_push($proxies, $item['name']);
+                $proxy[] = self::buildShadowsocks($user['uuid'], $item);
+                $proxies[] = $item['name'];
+            } elseif ($item['type'] === 'vmess') {
+                $proxy[] = self::buildVmess($user['uuid'], $item);
+                $proxies[] = $item['name'];
+            } elseif ($item['type'] === 'trojan' && !ServerNormalizer::isReality($item)) {
+                $proxy[] = self::buildTrojan($user['uuid'], $item);
+                $proxies[] = $item['name'];
             }
         }
 
-        $config['proxies'] = array_merge($config['proxies'] ? $config['proxies'] : [], $proxy);
+        $config['proxies'] = array_merge(is_array($config['proxies'] ?? null) ? $config['proxies'] : [], $proxy);
         foreach ($config['proxy-groups'] as $k => $v) {
             if (!is_array($config['proxy-groups'][$k]['proxies'])) $config['proxy-groups'][$k]['proxies'] = [];
             $isFilter = false;
@@ -80,99 +83,106 @@ class Clash
             $config['proxy-groups'][$k]['proxies'] = array_merge($config['proxy-groups'][$k]['proxies'], $proxies);
         }
 
-        $config['proxy-groups'] = array_filter($config['proxy-groups'], function($group) {
-            return $group['proxies'];
+        $config['proxy-groups'] = array_filter($config['proxy-groups'], function ($group) {
+            return !empty($group['proxies']);
         });
         $config['proxy-groups'] = array_values($config['proxy-groups']);
-        // Force the current subscription domain to be a direct rule
-        //$subsDomain = $_SERVER['HTTP_HOST'];
-        //if ($subsDomain) {
-        //    array_unshift($config['rules'], "DOMAIN,{$subsDomain},DIRECT");
-        //}
 
         $yaml = Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
-        $yaml = str_replace('$app_name', config('v2board.app_name', 'V2Board'), $yaml);
-        return $yaml;
+        $yaml = str_replace('$app_name', $appName, $yaml);
+
+        $extraHeaders = [
+            'Content-Disposition' => "attachment;filename*=UTF-8''" . rawurlencode($appName),
+        ];
+        $appUrl = (string)config('v2board.app_url', '');
+        if ($appUrl !== '') {
+            $extraHeaders['profile-web-page-url'] = $appUrl;
+        }
+        return ServerNormalizer::makeResponse($yaml, 'text/yaml', $user, $appName, $extraHeaders);
     }
 
     public static function buildShadowsocks($uuid, $server)
     {
-        $array = [];
-        $array['name'] = $server['name'];
-        $array['type'] = 'ss';
-        $array['server'] = $server['host'];
-        $array['port'] = $server['port'];
-        $array['cipher'] = $server['cipher'];
-        $array['password'] = $uuid;
-        $array['udp'] = true;
-        if (isset($server['obfs']) && $server['obfs'] === 'http') {
+        $server = ServerNormalizer::normalize($server);
+        $array = [
+            'name' => $server['name'],
+            'type' => 'ss',
+            'server' => $server['host'],
+            'port' => ServerNormalizer::firstPort($server),
+            'cipher' => $server['cipher'],
+            'password' => $uuid,
+            'udp' => true,
+        ];
+        $httpObfs = ServerNormalizer::ssHttpObfs($server);
+        if ($httpObfs !== null) {
             $array['plugin'] = 'obfs';
-            $plugin_opts = [
-                'mode' => 'http'
-            ];
-            if (isset($server['obfs-host'])) {
-                $plugin_opts['host'] = $server['obfs-host'];
+            $pluginOpts = ['mode' => 'http'];
+            if ($httpObfs['host'] !== '') {
+                $pluginOpts['host'] = $httpObfs['host'];
             }
-            $array['plugin-opts'] = $plugin_opts;
-        } elseif (($server['network'] ?? null) === 'http') {
-            $array['plugin'] = 'obfs';
-            $plugin_opts = [
-                'mode' => 'http'
-            ];
-            if (isset($server['network_settings']['Host'])) {
-                $plugin_opts['host'] = $server['network_settings']['Host'];
-            }
-            $array['plugin-opts'] = $plugin_opts;
+            $array['plugin-opts'] = $pluginOpts;
         }
         return $array;
     }
 
     public static function buildVmess($uuid, $server)
     {
-        $array = [];
-        $array['name'] = $server['name'];
-        $array['type'] = 'vmess';
-        $array['server'] = $server['host'];
-        $array['port'] = $server['port'];
-        $array['uuid'] = $uuid;
-        $array['alterId'] = 0;
-        $array['cipher'] = 'auto';
-        $array['udp'] = true;
+        $server = ServerNormalizer::normalize($server);
+        $array = [
+            'name' => $server['name'],
+            'type' => 'vmess',
+            'server' => $server['host'],
+            'port' => ServerNormalizer::firstPort($server),
+            'uuid' => $uuid,
+            'alterId' => 0,
+            'cipher' => 'auto',
+            'udp' => true,
+        ];
 
-        if ($server['tls']) {
+        if (ServerNormalizer::tlsMode($server) > 0) {
             $array['tls'] = true;
-            $tlsSettings = $server['tls_settings'] ?? $server['tlsSettings'] ?? [];
-            $array['skip-cert-verify'] = ((int)($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0)) == 1 ? true : false;
-            $array['servername'] = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
-
-        }
-        if ($server['network'] === 'tcp') {
-            $tcpSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-            if (isset($tcpSettings['header']['type']) && $tcpSettings['header']['type'] == 'http') {
-                $array['network'] = $tcpSettings['header']['type'];
-                if (isset($tcpSettings['header']['request']['headers']['Host'])) $array['http-opts']['headers']['Host'] = $tcpSettings['header']['request']['headers']['Host'];
-                if (isset($tcpSettings['header']['request']['path'])) $array['http-opts']['path'] = $tcpSettings['header']['request']['path'];
+            $array['skip-cert-verify'] = ServerNormalizer::allowInsecure($server);
+            $sni = ServerNormalizer::serverName($server);
+            if ($sni !== '') {
+                $array['servername'] = $sni;
             }
         }
-        if ($server['network'] === 'ws') {
+
+        $network = (string)($server['network'] ?? 'tcp');
+        $ns = $server['network_settings'];
+
+        if ($network === 'tcp') {
+            if (($ns['header']['type'] ?? '') === 'http') {
+                $array['network'] = 'http';
+                if (isset($ns['header']['request']['headers']['Host'])) {
+                    $array['http-opts']['headers']['Host'] = $ns['header']['request']['headers']['Host'];
+                }
+                if (isset($ns['header']['request']['path'])) {
+                    $array['http-opts']['path'] = $ns['header']['request']['path'];
+                }
+            }
+        } elseif ($network === 'ws') {
             $array['network'] = 'ws';
-            $wsSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-            $array['ws-opts'] = [];
-            if (!empty($wsSettings['path']))
-                $array['ws-opts']['path'] = $wsSettings['path'] . '?ed=2048';
-            if (!empty($wsSettings['headers']['Host']))
-                $array['ws-opts']['headers'] = ['Host' => $wsSettings['headers']['Host']];
-            if (isset($wsSettings['security']))
-                $array['cipher'] = $wsSettings['security'];
-            // lotusnetwork 优化: 0-RTT 早期数据头, 减少建连延迟
-            $array['max-early-data'] = 2048;
-            $array['early-data-header-name'] = 'Sec-WebSocket-Protocol';
-        }
-        if ($server['network'] === 'grpc') {
+            $wsOpts = [
+                'max-early-data' => 2048,
+                'early-data-header-name' => 'Sec-WebSocket-Protocol',
+            ];
+            if (!empty($ns['path'])) {
+                $wsOpts['path'] = $ns['path'];
+            }
+            if (!empty($ns['headers']['Host'])) {
+                $wsOpts['headers'] = ['Host' => $ns['headers']['Host']];
+            }
+            if (isset($ns['security'])) {
+                $array['cipher'] = $ns['security'];
+            }
+            $array['ws-opts'] = $wsOpts;
+        } elseif ($network === 'grpc') {
             $array['network'] = 'grpc';
-            $grpcSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
             $array['grpc-opts'] = [];
-            if (isset($grpcSettings['serviceName'])) $array['grpc-opts']['grpc-service-name'] = $grpcSettings['serviceName'];
+            if (isset($ns['serviceName'])) {
+                $array['grpc-opts']['grpc-service-name'] = $ns['serviceName'];
+            }
         }
 
         return $array;
@@ -180,31 +190,36 @@ class Clash
 
     public static function buildTrojan($password, $server)
     {
-        $array = [];
-        $array['name'] = $server['name'];
-        $array['type'] = 'trojan';
-        $array['server'] = $server['host'];
-        $array['port'] = $server['port'];
-        $array['password'] = $password;
-        $array['udp'] = true;
-        if(isset($server['network']) && in_array($server['network'], ["grpc", "ws"])){
-            $array['network'] = $server['network'];
-            // grpc配置
-            if($server['network'] === "grpc" && isset($server['network_settings']['serviceName'])) {
-                $array['grpc-opts']['grpc-service-name'] = $server['network_settings']['serviceName'];
+        $server = ServerNormalizer::normalize($server);
+        $array = [
+            'name' => $server['name'],
+            'type' => 'trojan',
+            'server' => $server['host'],
+            'port' => ServerNormalizer::firstPort($server),
+            'password' => $password,
+            'udp' => true,
+        ];
+        $network = (string)($server['network'] ?? 'tcp');
+        $ns = $server['network_settings'];
+        if ($network === 'grpc') {
+            $array['network'] = 'grpc';
+            if (isset($ns['serviceName'])) {
+                $array['grpc-opts']['grpc-service-name'] = $ns['serviceName'];
             }
-            // ws配置
-            if($server['network'] === "ws") {
-                if(isset($server['network_settings']['path'])) {
-                    $array['ws-opts']['path'] = $server['network_settings']['path'];
-                }
-                if(isset($server['network_settings']['headers']['Host'])){
-                    $array['ws-opts']['headers']['Host'] = $server['network_settings']['headers']['Host'];
-                }
+        } elseif ($network === 'ws') {
+            $array['network'] = 'ws';
+            if (isset($ns['path'])) {
+                $array['ws-opts']['path'] = $ns['path'];
             }
-        };
-        $array['sni'] = $server['server_name'] ?? (($server['tls_settings'] ?? [])['server_name'] ?? '');
-        $array['skip-cert-verify'] = ((int)(($server['tls_settings'] ?? [])['allow_insecure'] ?? ($server['allow_insecure'] ?? 0))) == 1 ? true : false;
+            if (isset($ns['headers']['Host'])) {
+                $array['ws-opts']['headers']['Host'] = $ns['headers']['Host'];
+            }
+        }
+        $sni = ServerNormalizer::serverName($server);
+        if ($sni !== '') {
+            $array['sni'] = $sni;
+        }
+        $array['skip-cert-verify'] = ServerNormalizer::allowInsecure($server);
         return $array;
     }
 

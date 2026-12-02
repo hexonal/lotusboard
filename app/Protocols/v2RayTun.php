@@ -11,7 +11,7 @@ class v2RayTun
     private $user;
     private $options;
 
-    public function __construct($user, $servers, array $options = null)
+    public function __construct($user, $servers, ?array $options = null)
     {
         $this->user = $user;
         $this->servers = $servers;
@@ -20,22 +20,23 @@ class v2RayTun
 
     public function handle()
     {
-        // 节点组内容，和 V2rayNG 一致
+        // 节点组内容，和 V2rayNG 一致（支持 Xray v26 finalmask fm=）
         $uri = '';
         foreach ($this->servers as $server) {
-            $uri .= Helper::buildUri($this->user['uuid'], $server);
+            $uri .= Helper::buildUri($this->user['uuid'], $server, ['include_finalmask' => true]);
         }
         $body = base64_encode($uri);
 
         // 构建 v2raytun 标头
         $appName = config('v2board.app_name', 'V2Board');
         $headers = [
+            'Content-Type' => 'text/plain; charset=utf-8',
             // profile-title 支持 base64 和原文
             'profile-title' => $this->getProfileTitle($appName),
             // subscription-userinfo
             'subscription-userinfo' => $this->getUserInfoHeader($this->user),
             // profile-update-interval
-            'profile-update-interval' => $this->options['profile_update_interval'] ?? '24',
+            'profile-update-interval' => (string)($this->options['profile_update_interval'] ?? '24'),
         ];
 
         // routing 路由（base64）
@@ -51,18 +52,13 @@ class v2RayTun
             $headers['announce-url'] = $this->options['announce_url'];
         }
         // update-always 每次登录强制更新订阅
-        if (!empty($this->options['update_always'])) {
-            $headers['update-always'] = isset($this->options['update_always']) ? ($this->options['update_always'] ? 'true' : 'false') : 'true';
+        if (array_key_exists('update_always', $this->options)) {
+            $headers['update-always'] = $this->options['update_always'] ? 'true' : 'false';
         }
         // Content-Disposition
         $headers['Content-Disposition'] = 'attachment; filename="' . $appName . '"';
 
-        // 返回响应
-        $response = response($body, 200);
-        foreach ($headers as $k => $v) {
-            $response->header($k, $v);
-        }
-        return $response;
+        return response($body, 200, $headers);
     }
 
     // profile-title 支持 base64 和原文
@@ -88,7 +84,7 @@ class v2RayTun
     // announce 支持 base64 和原文
     protected function getAnnounceHeader($announce)
     {
-        if (isset($this->options['announce_base64']) && $this->options['announce_base64']) {
+        if (!empty($this->options['announce_base64'])) {
             return 'base64:' . base64_encode($announce);
         }
         return $announce;

@@ -23,8 +23,9 @@ class VlessController extends Controller
             'tls' => 'required|in:0,1,2',
             'tls_settings' => 'nullable|array',
             'flow' => 'nullable|in:xtls-rprx-vision',
-            'network' => 'required',
+            'network' => 'required|in:tcp,ws,grpc,httpupgrade,xhttp',
             'network_settings' => 'nullable|array',
+            'trusted_x_forwarded_for' => 'nullable',
             'encryption' => 'nullable',
             'encryption_settings' => 'nullable|array',
             'tags' => 'nullable|array',
@@ -49,7 +50,43 @@ class VlessController extends Controller
                 $params['tls_settings']['server_port'] = "443";
             }
         }
-        if ($params['network'] != 'tcp') {
+        if (isset($params['tls_settings']) && is_array($params['tls_settings'])) {
+            $params['tls_settings'] = V2nodeController::normalizeTlsSettings($params['tls_settings']);
+        }
+        if (isset($params['tls_settings']) && !empty($params['tls_settings']['ech']) && $params['tls_settings']['ech'] === 'custom') {
+            if (empty($params['tls_settings']['ech_server_name'])) {
+                $params['tls_settings']['ech'] = '';
+            } else {
+                $outerSni = $params['tls_settings']['ech_server_name'];
+                if (empty($params['tls_settings']['ech_key']) || empty($params['tls_settings']['ech_config'])) {
+                    $echPair = Helper::generateEchKeyPair($outerSni);
+                    if (empty($params['tls_settings']['ech_key'])) {
+                        $params['tls_settings']['ech_key'] = $echPair['ech_key'];
+                    }
+                    if (empty($params['tls_settings']['ech_config'])) {
+                        $params['tls_settings']['ech_config'] = $echPair['ech_config'];
+                    }
+                }
+            }
+        }
+        $topLevelTrustedXff = $params['trusted_x_forwarded_for'] ?? null;
+        unset($params['trusted_x_forwarded_for']);
+        if (isset($params['network_settings']) || $topLevelTrustedXff !== null) {
+            $ns = is_array($params['network_settings'] ?? null) ? $params['network_settings'] : [];
+            $rawTrustedXff = $topLevelTrustedXff
+                ?? ($ns['trusted_x_forwarded_for'] ?? ($ns['trustedXForwardedFor'] ?? null));
+            unset($ns['trustedXForwardedFor']);
+            if ($rawTrustedXff !== null) {
+                $normalizedXff = V2nodeController::normalizeStringList($rawTrustedXff);
+                if (!empty($normalizedXff)) {
+                    $ns['trusted_x_forwarded_for'] = $normalizedXff;
+                } else {
+                    unset($ns['trusted_x_forwarded_for']);
+                }
+            }
+            $params['network_settings'] = $ns;
+        }
+        if ($params['network'] !== 'tcp' && (($params['encryption'] ?? '') !== 'mlkem768x25519plus')) {
             $params['flow'] = null;
         }
         if ($params['network'] == 'xhttp' && isset($params['network_settings'])) {
@@ -86,10 +123,16 @@ class VlessController extends Controller
         if (isset($params['encryption']) && $params['encryption'] == 'mlkem768x25519plus') {
             $keyPair = SodiumCompat::crypto_box_keypair();
             $params['encryption_settings'] = $params['encryption_settings'] ?? [];
+            if (!isset($params['encryption_settings']['mode'])) {
+                $params['encryption_settings']['mode'] = 'native';
+            }
             if (isset($params['encryption_settings']['rtt'])) {
                 if ($params['encryption_settings']['rtt'] == '1rtt') {
                     $params['encryption_settings']['ticket'] = '0s';
                 }
+            } else {
+                $params['encryption_settings']['rtt'] = '0rtt';
+                $params['encryption_settings']['ticket'] = '600s';
             }
             if (!isset($params['encryption_settings']['private_key'])) {
                 $params['encryption_settings']['private_key'] = Helper::base64EncodeUrlSafe(SodiumCompat::crypto_box_secretkey($keyPair));

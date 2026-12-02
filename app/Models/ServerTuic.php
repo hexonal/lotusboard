@@ -2,10 +2,12 @@
 
 namespace App\Models;
 
+use App\Models\Concerns\InvalidatesServerCache;
 use Illuminate\Database\Eloquent\Model;
 
 class ServerTuic extends Model
 {
+    use InvalidatesServerCache;
     protected $table = 'v2_server_tuic';
     protected $dateFormat = 'U';
     protected $guarded = ['id'];

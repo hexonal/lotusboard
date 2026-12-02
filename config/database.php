@@ -2,6 +2,41 @@
 
 use Illuminate\Support\Str;
 
+$redisPersistent = filter_var(env('REDIS_PERSISTENT', false), FILTER_VALIDATE_BOOLEAN);
+
+$redisDefaultExtras = [];
+$redisCacheExtras = [];
+if ($redisPersistent) {
+    $redisDefaultExtras['persistent'] = true;
+    $redisDefaultExtras['persistent_id'] = 'default';
+    $redisCacheExtras['persistent'] = true;
+    $redisCacheExtras['persistent_id'] = 'cache';
+}
+
+$redisSerializerEnv = strtolower(trim((string)env('REDIS_SERIALIZER', '')));
+if ($redisSerializerEnv === 'igbinary' && defined('Redis::SERIALIZER_IGBINARY')) {
+    $redisCacheExtras['serializer'] = constant('Redis::SERIALIZER_IGBINARY');
+} elseif ($redisSerializerEnv === 'php' && defined('Redis::SERIALIZER_PHP')) {
+    $redisCacheExtras['serializer'] = constant('Redis::SERIALIZER_PHP');
+} elseif ($redisSerializerEnv === 'none' && defined('Redis::SERIALIZER_NONE')) {
+    $redisCacheExtras['serializer'] = constant('Redis::SERIALIZER_NONE');
+}
+
+$redisCompressionEnv = strtolower(trim((string)env('REDIS_COMPRESSION', '')));
+if ($redisCompressionEnv === 'zstd' && defined('Redis::COMPRESSION_ZSTD')) {
+    $redisCacheExtras['compression'] = constant('Redis::COMPRESSION_ZSTD');
+} elseif ($redisCompressionEnv === 'lz4' && defined('Redis::COMPRESSION_LZ4')) {
+    $redisCacheExtras['compression'] = constant('Redis::COMPRESSION_LZ4');
+} elseif ($redisCompressionEnv === 'lzf' && defined('Redis::COMPRESSION_LZF')) {
+    $redisCacheExtras['compression'] = constant('Redis::COMPRESSION_LZF');
+} elseif ($redisCompressionEnv === 'none' && defined('Redis::COMPRESSION_NONE')) {
+    $redisCacheExtras['compression'] = constant('Redis::COMPRESSION_NONE');
+}
+
+$mysqlSslCaKey = defined('Pdo\\Mysql::ATTR_SSL_CA')
+    ? constant('Pdo\\Mysql::ATTR_SSL_CA')
+    : (defined('PDO::MYSQL_ATTR_SSL_CA') ? PDO::MYSQL_ATTR_SSL_CA : null);
+
 return [
 
     /*
@@ -58,8 +93,8 @@ return [
             'prefix_indexes' => true,
             'strict' => true,
             'engine' => null,
-            'options' => extension_loaded('pdo_mysql') ? array_filter([
-                PDO::MYSQL_ATTR_SSL_CA => env('MYSQL_ATTR_SSL_CA'),
+            'options' => (extension_loaded('pdo_mysql') && $mysqlSslCaKey !== null) ? array_filter([
+                $mysqlSslCaKey => env('MYSQL_ATTR_SSL_CA'),
             ]) : [],
         ],
 
@@ -126,21 +161,21 @@ return [
             'prefix' => env('REDIS_PREFIX', Str::slug(env('APP_NAME', 'laravel'), '_') . '_database_'),
         ],
 
-        'default' => [
+        'default' => array_merge([
             'url' => env('REDIS_URL'),
             'host' => env('REDIS_HOST', '127.0.0.1'),
             'password' => env('REDIS_PASSWORD', null),
             'port' => env('REDIS_PORT', 6379),
             'database' => env('REDIS_DB', 0),
-        ],
+        ], $redisDefaultExtras),
 
-        'cache' => [
+        'cache' => array_merge([
             'url' => env('REDIS_URL'),
             'host' => env('REDIS_HOST', '127.0.0.1'),
             'password' => env('REDIS_PASSWORD', null),
             'port' => env('REDIS_PORT', 6379),
             'database' => env('REDIS_CACHE_DB', 1),
-        ],
+        ], $redisCacheExtras),
 
     ],
 

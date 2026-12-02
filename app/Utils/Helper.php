@@ -1,8 +1,11 @@
 <?php
 
 namespace App\Utils;
+
 use App\Models\User;
+use App\Protocols\Support\ServerNormalizer;
 use Illuminate\Support\Facades\Cache;
+use ParagonIE_Sodium_Compat as SodiumCompat;
 
 class Helper
 {
@@ -38,9 +41,44 @@ class Helper
 
     public static function exchange($from, $to)
     {
-        $result = file_get_contents('https://api.exchangerate.host/latest?symbols=' . $to . '&base=' . $from);
-        $result = json_decode($result, true);
-        return $result['rates'][$to];
+        $fromCode = strtoupper(trim((string)$from));
+        $toCode = strtoupper(trim((string)$to));
+        if ($fromCode === '' || $toCode === '') {
+            throw new \InvalidArgumentException('Currency codes must not be empty');
+        }
+        if ($fromCode === $toCode) {
+            return 1.0;
+        }
+
+        $cacheKey = "EXCHANGE_RATE_{$fromCode}_{$toCode}";
+        return Cache::remember($cacheKey, 3600, static function () use ($fromCode, $toCode) {
+            $endpoint = trim((string)config('v2board.exchange_api_url', ''));
+            if ($endpoint === '') {
+                $endpoint = 'https://open.er-api.com/v6/latest/' . rawurlencode($fromCode);
+            } else {
+                $endpoint = str_replace(
+                    ['{from}', '{to}'],
+                    [rawurlencode($fromCode), rawurlencode($toCode)],
+                    $endpoint
+                );
+            }
+
+            $client = new \GuzzleHttp\Client([
+                'timeout' => 5,
+                'connect_timeout' => 3,
+                'http_errors' => false,
+            ]);
+            $res = $client->get($endpoint);
+            if ($res->getStatusCode() !== 200) {
+                throw new \RuntimeException('Exchange rate API returned HTTP ' . $res->getStatusCode());
+            }
+            $data = json_decode((string)$res->getBody(), true);
+            $rate = $data['rates'][$toCode] ?? null;
+            if (!is_numeric($rate) || (float)$rate <= 0) {
+                throw new \RuntimeException("Exchange rate unavailable for {$fromCode}->{$toCode}");
+            }
+            return (float)$rate;
+        });
     }
 
     public static function randomChar($len, $special = false)
@@ -60,11 +98,12 @@ class Helper
 
     public static function multiPasswordVerify($algo, $salt, $password, $hash)
     {
-        switch($algo) {
-            case 'md5': return md5($password) === $hash;
-            case 'sha256': return hash('sha256', $password) === $hash;
-            case 'md5salt': return md5($password . $salt) === $hash;
-            default: return password_verify($password, $hash);
+        $hash = (string)$hash;
+        switch ($algo) {
+            case 'md5': return hash_equals($hash, md5((string)$password));
+            case 'sha256': return hash_equals($hash, hash('sha256', (string)$password));
+            case 'md5salt': return hash_equals($hash, md5((string)$password . (string)$salt));
+            default: return password_verify((string)$password, $hash);
         }
     }
 
@@ -104,7 +143,7 @@ class Helper
         if (empty($path)) {
             $path = '/api/v1/client/subscribe';
         } 
-        $subscribeUrls = explode(',', config('v2board.subscribe_url'));
+        $subscribeUrls = explode(',', (string)config('v2board.subscribe_url', ''));
         $subscribeUrl = $subscribeUrls[rand(0, count($subscribeUrls) - 1)];
         switch ($submethod) {
             case 0:
@@ -143,8 +182,16 @@ class Helper
     }
 
     public static function randomPort($range) {
-        $portRange = explode('-', $range);
-        return rand($portRange[0], $portRange[1]);
+        $portRange = explode('-', (string)$range);
+        if (count($portRange) < 2) {
+            return (int)$portRange[0];
+        }
+        $min = (int)$portRange[0];
+        $max = (int)$portRange[1];
+        if ($min > $max) {
+            [$min, $max] = [$max, $min];
+        }
+        return rand($min, $max);
     }
 
     public static function base64EncodeUrlSafe($data)
@@ -168,14 +215,18 @@ class Helper
         return strtr(rawurlencode($str), $revert);
     }
 
-    public static function buildUri($uuid, $server)
+    public static function buildUri($uuid, $server, array $options = [])
     {
-        if ($server['type'] == 'v2node') {
-            $server['type'] = $server['protocol'];
-        } 
+        $server = ServerNormalizer::normalize($server);
+        if (ServerNormalizer::isXmc($server) && !($options['include_finalmask'] ?? true)) {
+            return '';
+        }
         $method = "build" . ucfirst($server['type']) . "Uri";
 
         if (method_exists(self::class, $method)) {
+            if ($method === 'buildVlessUri') {
+                return self::buildVlessUri($uuid, $server, $options);
+            }
             return self::$method($uuid, $server);
         }
 
@@ -185,8 +236,8 @@ class Helper
     public static function buildUriString($scheme, $auth, $server, $name, $params = [])
     {
         $host = self::formatHost($server['host']);
-        $port = $server['port'];
-        $query = http_build_query($params);
+        $port = ServerNormalizer::firstPort($server);
+        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
 
         return "{$scheme}://{$auth}@{$host}:{$port}?{$query}#{$name}\r\n";
     }
@@ -198,76 +249,76 @@ class Helper
 
     public static function buildShadowsocksUri($uuid, $server)
     {
+        $server = ServerNormalizer::normalize($server);
         $cipher = $server['cipher'];
-        if (strpos($cipher, '2022-blake3') !== false) {
-            $length = $cipher === '2022-blake3-aes-128-gcm' ? 16 : 32;
-            $serverKey = Helper::getServerKey($server['created_at'], $length);
-            $userKey = Helper::uuidToBase64($uuid, $length);
-            $password = "{$serverKey}:{$userKey}";
-        } else {
-            $password = $uuid;
-        }
+        $password = ServerNormalizer::ss2022Password((string)$uuid, $server);
         $name = rawurlencode($server['name']);
         $str = str_replace(['+', '/', '='], ['-', '_', ''], base64_encode("{$cipher}:{$password}"));
         $add = self::formatHost($server['host']);
-        $uri = "ss://{$str}@{$add}:{$server['port']}";
-        if (($server['obfs'] ?? null) == 'http') {
-            // 兼容 snake_case 与 dash 命名,并对 plugin query 内的值做 rawurlencode
-            $obfsHost = rawurlencode($server['obfs_host'] ?? $server['obfs-host'] ?? '');
-            $obfsPath = rawurlencode($server['obfs_path'] ?? $server['obfs-path'] ?? '/');
+        $port = ServerNormalizer::firstPort($server);
+        $uri = "ss://{$str}@{$add}:{$port}";
+        $httpObfs = ServerNormalizer::ssHttpObfs($server);
+        if ($httpObfs !== null) {
+            $obfsHost = rawurlencode($httpObfs['host']);
+            $obfsPath = rawurlencode($httpObfs['path']);
             $uri .= "?plugin=obfs-local;obfs=http;obfs-host={$obfsHost};path={$obfsPath}";
-        } else if ((($server['network'] ?? null) == 'http') && isset($server['network_settings']['Host'])) {
-            $obfsHost = rawurlencode($server['network_settings']['Host']);
-            $obfsPath = rawurlencode($server['network_settings']['path'] ?? '/');
-            $uri .= "?plugin=obfs-local;obfs=tls;obfs-host={$obfsHost};path={$obfsPath}";
         }
-        return $uri."#{$name}\r\n";
+        return $uri . "#{$name}\r\n";
     }
 
     public static function buildVmessUri($uuid, $server)
     {
+        $server = ServerNormalizer::normalize($server);
+        $tlsMode = ServerNormalizer::tlsMode($server);
         $config = [
             "v" => "2",
             "ps" => $server['name'],
-            "add" => self::formatHost($server['host']),
-            "port" => (string)$server['port'],
+            "add" => (string)$server['host'],
+            "port" => (string)ServerNormalizer::firstPort($server),
             "id" => $uuid,
             "aid" => '0',
             "scy" => 'auto',
-            "net" => $server['network'],
+            "net" => $server['network'] ?? 'tcp',
             "type" => 'none',
             "host" => '',
             "path" => '',
-            "tls" => $server['tls'] ? "tls" : "",
-            "fp" => 'chrome',
+            "tls" => $tlsMode > 0 ? "tls" : "",
         ];
 
-        if ($server['tls']) {
-            $tlsSettings = $server['tls_settings'] ?? $server['tlsSettings'] ?? [];
-            $config['allowInsecure'] = (int)($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0);
-            $config['sni'] = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
+        if ($tlsMode > 0) {
+            $config['fp'] = ServerNormalizer::fingerprint($server, 'chrome');
+            $config['allowInsecure'] = ServerNormalizer::allowInsecure($server) ? 1 : 0;
+            $config['sni'] = ServerNormalizer::serverName($server);
+            $echMode = ServerNormalizer::echMode($server);
+            if ($echMode === 'cloudflare') {
+                $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
+            } elseif ($echMode === 'custom') {
+                $config['ech'] = ServerNormalizer::echConfigBase64($server);
+            }
         }
-        
-        $network = (string)$server['network'];
-        // 统一 snake_case 优先,与 configureNetworkSettings/其他 builder 一致
-        $networkSettings = $server['network_settings'] ?? ($server['networkSettings'] ?? []);
-    
+
+        $network = (string)($server['network'] ?? 'tcp');
+        $networkSettings = $server['network_settings'];
+
         switch ($network) {
             case 'tcp':
                 if (!empty($networkSettings['header']['type']) && $networkSettings['header']['type'] === 'http') {
                     $config['type'] = $networkSettings['header']['type'];
-                    $config['host'] = $networkSettings['header']['request']['headers']['Host'][0] ?? null;
-                    $config['path'] = $networkSettings['header']['request']['path'][0] ?? null;
+                    $config['host'] = $networkSettings['header']['request']['headers']['Host'][0] ?? '';
+                    $config['path'] = $networkSettings['header']['request']['path'][0] ?? '';
                 }
                 break;
-    
+
             case 'ws':
-                $config['path'] = $networkSettings['path'] ?? null;
-                $config['host'] = $networkSettings['headers']['Host'] ?? null;
+                $config['path'] = $networkSettings['path'] ?? '';
+                $config['host'] = $networkSettings['headers']['Host'] ?? '';
+                if (!empty($networkSettings['security'])) {
+                    $config['scy'] = $networkSettings['security'];
+                }
                 break;
-    
+
             case 'grpc':
-                $config['path'] = $networkSettings['serviceName'] ?? null;
+                $config['path'] = $networkSettings['serviceName'] ?? '';
                 break;
 
             case 'kcp':
@@ -278,272 +329,324 @@ class Helper
                 break;
 
             case 'httpupgrade':
-                $config['path'] = $networkSettings['path'] ?? null;
-                $config['host'] = $networkSettings['host'] ?? null;
+                $config['path'] = $networkSettings['path'] ?? '';
+                $config['host'] = $networkSettings['host'] ?? ($networkSettings['headers']['Host'] ?? '');
                 break;
-            
+
             case 'xhttp':
-                $config['path'] = $networkSettings['path'] ?? null;
-                $config['host'] = $networkSettings['host'] ?? null;
+                $config['path'] = $networkSettings['path'] ?? '';
+                $config['host'] = $networkSettings['host'] ?? '';
                 $config['mode'] = $networkSettings['mode'] ?? 'auto';
-                $config['extra'] = isset($networkSettings['extra']) ? json_encode($networkSettings['extra'], JSON_UNESCAPED_SLASHES) : null;
+                if (isset($networkSettings['extra'])) {
+                    $config['extra'] = json_encode($networkSettings['extra'], JSON_UNESCAPED_SLASHES);
+                }
                 break;
         }
 
-        return "vmess://" . base64_encode(json_encode($config)) . "\r\n";
+        $config = array_filter($config, static function ($v) {
+            return $v !== null;
+        });
+
+        return "vmess://" . base64_encode(json_encode($config, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE)) . "\r\n";
     }
 
-    public static function buildVlessUri($uuid, $server)
+    public static function buildVlessUri($uuid, $server, array $options = [])
     {
+        $server = ServerNormalizer::normalize($server);
         $name = self::encodeURIComponent($server['name']);
-        // 与 buildVmessUri 一致: tls_settings 优先, tlsSettings 兜底
-        $tlsSettings = $server['tls_settings'] ?? ($server['tlsSettings'] ?? []);
+        $tlsMode = ServerNormalizer::tlsMode($server);
+        $network = (string)($server['network'] ?? 'tcp');
 
         $config = [
-            "type" => $server['network'],
-            "encryption" => "none",
-            "host" => "",
-            "path" => "",
-            "headerType" => "none",
-            "quicSecurity" => "none",
-            "serviceName" => "",
-            "security" => $server['tls'] != 0 ? ($server['tls'] == 2 ? "reality" : "tls") : "",
-            "flow" => $server['flow'] ?? '',
-            "fp" => $tlsSettings['fingerprint'] ?? 'chrome',
+            'type' => $network,
+            'encryption' => ServerNormalizer::vlessEncryptionString($server) ?? 'none',
+            'security' => $tlsMode === 2 ? 'reality' : ($tlsMode === 1 ? 'tls' : 'none'),
         ];
 
-        // Reality 不允许 insecure；其他 tls 模式同时输出 insecure/allowInsecure 兼容各客户端
-        if ($server['tls'] != 2) {
-            $allowInsecure = (int)($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0);
-            $config['insecure'] = $allowInsecure;
-            $config['allowInsecure'] = $allowInsecure;
+        if (!empty($server['flow'])) {
+            $config['flow'] = $server['flow'];
         }
 
-        if ($server['tls']) {
-            $config['sni'] = $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
-            if ($server['tls'] == 2) {
-                $config['pbk'] = $tlsSettings['public_key'] ?? $tlsSettings['publicKey'] ?? '';
-                $config['sid'] = $tlsSettings['short_id'] ?? $tlsSettings['shortId'] ?? '';
+        if ($tlsMode > 0) {
+            $config['fp'] = ServerNormalizer::fingerprint($server, 'chrome');
+            $sni = ServerNormalizer::serverName($server);
+            if ($sni !== '') {
+                $config['sni'] = $sni;
+            }
+            $alpn = ServerNormalizer::alpn($server);
+            if (!empty($alpn)) {
+                $config['alpn'] = implode(',', $alpn);
+            }
+            if ($tlsMode === 2) {
+                $pbk = ServerNormalizer::publicKey($server);
+                $sid = ServerNormalizer::shortId($server);
+                $spx = ServerNormalizer::spiderX($server);
+                $pqv = ServerNormalizer::mldsa65Verify($server);
+                if ($pbk !== '') $config['pbk'] = $pbk;
+                if ($sid !== '') $config['sid'] = $sid;
+                if ($spx !== '') $config['spx'] = $spx;
+                if ($pqv !== '') $config['pqv'] = $pqv;
+            } else {
+                $allowInsecure = ServerNormalizer::allowInsecure($server) ? 1 : 0;
+                $config['insecure'] = $allowInsecure;
+                $config['allowInsecure'] = $allowInsecure;
             }
         }
-        if (!empty($tlsSettings['ech'])) {
-            if ($tlsSettings['ech'] === 'cloudflare') {
-                $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
-            } elseif ($tlsSettings['ech'] === 'custom' && !empty($tlsSettings['ech_config'])) {
-                $config['ech'] = is_array($tlsSettings['ech_config']) ? $tlsSettings['ech_config'][0] : $tlsSettings['ech_config'];
+
+        $echMode = ServerNormalizer::echMode($server);
+        if ($echMode === 'cloudflare') {
+            $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
+        } elseif ($echMode === 'custom') {
+            $echB64 = ServerNormalizer::echConfigBase64($server);
+            if ($echB64 !== null) {
+                $config['ech'] = $echB64;
             }
         }
-        if (isset($server['encryption']) && $server['encryption'] == 'mlkem768x25519plus') {
-            $encSettings = $server['encryption_settings'] ?? [];
-            if (!empty($encSettings['password'])) {
-                $enc = 'mlkem768x25519plus.' . ($encSettings['mode'] ?? 'native') . '.' . ($encSettings['rtt'] ?? '1rtt');
-                if (!empty($encSettings['client_padding'])) {
-                    $enc .= '.' . $encSettings['client_padding'];
+
+        if (($options['include_finalmask'] ?? true) && ServerNormalizer::isXmc($server)) {
+            $fmSettings = is_array($server['finalmask_tcp_settings'] ?? null) ? $server['finalmask_tcp_settings'] : [];
+            if (!empty($fmSettings['password'])) {
+                $xmcSettings = ['password' => (string)$fmSettings['password']];
+                if (!empty($fmSettings['hostname'])) {
+                    $xmcSettings['hostname'] = (string)$fmSettings['hostname'];
                 }
-                $enc .= '.' . $encSettings['password'];
-                $config['encryption'] = $enc;
+                if (!empty($fmSettings['usernames'])) {
+                    $xmcSettings['usernames'] = (array)$fmSettings['usernames'];
+                }
+                $config['fm'] = json_encode([
+                    'tcp' => [
+                        [
+                            'type' => 'xmc',
+                            'settings' => $xmcSettings,
+                        ],
+                    ],
+                ], JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
             }
         }
 
         self::configureNetworkSettings($server, $config);
+
+        $config = array_filter($config, static function ($v) {
+            return $v !== null && $v !== '';
+        });
 
         return self::buildUriString('vless', $uuid, $server, $name, $config);
     }
 
     public static function buildTrojanUri($password, $server)
     {
-        $tlsSettings = $server['tls_settings'] ?? ($server['tlsSettings'] ?? []);
-        $config = [
-            'allowInsecure' => $server['allow_insecure'] ?? ($tlsSettings['allow_insecure'] ?? 0),
-            'peer' => $server['server_name'] ?? ($tlsSettings['server_name'] ?? ''),
-            'sni' => $server['server_name'] ?? ($tlsSettings['server_name'] ?? ''),
-            'type'=> $server['network'],
-        ];
+        $server = ServerNormalizer::normalize($server);
+        $allowInsecure = ServerNormalizer::allowInsecure($server) ? 1 : 0;
+        $sni = ServerNormalizer::serverName($server);
+        $network = (string)($server['network'] ?? 'tcp');
 
-        if(isset($server['network']) && in_array($server['network'], ["grpc", "ws"])){
-            if($server['network'] === "grpc" && isset($server['network_settings']['serviceName'])) {
-                $config['serviceName'] = $server['network_settings']['serviceName'];
-            }
-            if($server['network'] === "ws") {
-                if(isset($server['network_settings']['path'])) {
-                    $config['path'] = $server['network_settings']['path'];
-                }
-                if(isset($server['network_settings']['headers']['Host'])) {
-                    $config['host'] = $server['network_settings']['headers']['Host'];
-                }
+        $config = [
+            'allowInsecure' => $allowInsecure,
+            'insecure' => $allowInsecure,
+            'security' => ServerNormalizer::isReality($server) ? 'reality' : 'tls',
+            'type' => $network,
+        ];
+        if ($sni !== '') {
+            $config['peer'] = $sni;
+            $config['sni'] = $sni;
+        }
+        $fp = ServerNormalizer::fingerprint($server, '');
+        if ($fp !== '') {
+            $config['fp'] = $fp;
+        }
+        if (ServerNormalizer::isReality($server)) {
+            unset($config['allowInsecure'], $config['insecure']);
+            $pbk = ServerNormalizer::publicKey($server);
+            $sid = ServerNormalizer::shortId($server);
+            if ($pbk !== '') $config['pbk'] = $pbk;
+            if ($sid !== '') $config['sid'] = $sid;
+        }
+
+        if (in_array($network, ['grpc', 'ws', 'httpupgrade', 'xhttp', 'tcp'], true)) {
+            self::configureNetworkSettings($server, $config);
+        }
+
+        $echMode = ServerNormalizer::echMode($server);
+        if ($echMode === 'cloudflare') {
+            $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
+        } elseif ($echMode === 'custom') {
+            $echB64 = ServerNormalizer::echConfigBase64($server);
+            if ($echB64 !== null) {
+                $config['ech'] = $echB64;
             }
         }
-        if (!empty($tlsSettings['ech'])) {
-            if ($tlsSettings['ech'] === 'cloudflare') {
-                $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
-            } elseif ($tlsSettings['ech'] === 'custom' && !empty($tlsSettings['ech_config'])) {
-                $config['ech'] = is_array($tlsSettings['ech_config']) ? $tlsSettings['ech_config'][0] : $tlsSettings['ech_config'];
-            }
-        }
-        $query = http_build_query($config);
-        return "trojan://" . rawurlencode($password) . "@" . self::formatHost($server['host']) . ":{$server['port']}?{$query}#". rawurlencode($server['name']) . "\r\n";
+
+        $config = array_filter($config, static function ($v) {
+            return $v !== null && $v !== '';
+        });
+
+        $query = http_build_query($config, '', '&', PHP_QUERY_RFC3986);
+        $port = ServerNormalizer::firstPort($server);
+        return "trojan://" . rawurlencode($password) . "@" . self::formatHost($server['host']) . ":{$port}?{$query}#" . rawurlencode($server['name']) . "\r\n";
     }
 
     public static function buildHysteriaUri($password, $server)
     {
+        $server = ServerNormalizer::normalize($server);
+        $isV2 = (int)($server['version'] ?? 1) === 2;
+        if ($isV2) {
+            return self::buildHysteria2Uri($password, $server);
+        }
+
         $remote = self::formatHost($server['host']);
         $name = self::encodeURIComponent($server['name']);
+        $firstPort = ServerNormalizer::firstPort($server);
+        $insecure = ServerNormalizer::allowInsecure($server) ? 1 : 0;
+        $sni = ServerNormalizer::serverName($server);
 
-        $parts = explode(",", $server['port']);
-        $firstPort = strpos($parts[0], '-') !== false ? explode('-', $parts[0])[0] : $parts[0];
-
-        $tlsSettings = $server['tls_settings'] ?? [];
-        $insecure = $server['insecure'] ?? ($tlsSettings['allow_insecure'] ?? 0);
-        $sni = $server['server_name'] ?? ($tlsSettings['server_name'] ?? '');
-
-        $encodedPassword = rawurlencode($password);
-        $isV2 = $server['version'] == 2;
-
-        // 用 http_build_query 统一编码 SNI/obfs 等字段, 避免特殊字符破坏 URI
         $params = [
+            'protocol' => 'udp',
+            'auth' => $password,
             'insecure' => $insecure,
-            'sni' => $sni,
+            'peer' => $sni,
+            'upmbps' => $server['up_mbps'] ?? 0,
+            'downmbps' => $server['down_mbps'] ?? 0,
         ];
-        if (!$isV2) {
-            $params = [
-                'protocol' => 'udp',
-                'auth' => $password,  // http_build_query 会自动 rawurlencode
-                'insecure' => $insecure,
-                'peer' => $sni,
-                'upmbps' => $server['up_mbps'],
-                'downmbps' => $server['down_mbps'],
-            ];
-        }
-        if (isset($server['obfs']) && isset($server['obfs_password'])) {
+        if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
             $params['obfs'] = $server['obfs'];
-            $params[$isV2 ? 'obfs-password' : 'obfsParam'] = $server['obfs_password'];
+            $params['obfsParam'] = $server['obfs_password'];
         }
-        if (count($parts) !== 1 || strpos($parts[0], '-') !== false) {
-            $params['mport'] = (string)($server['mport'] ?? $server['port']);
+        $mport = ServerNormalizer::portHoppingRange($server);
+        if ($mport !== null) {
+            $params['mport'] = $mport;
         }
-        $query = http_build_query($params);
-
-        $uri = $isV2
-            ? "hysteria2://{$encodedPassword}@{$remote}:{$firstPort}/?{$query}"
-            : "hysteria://{$remote}:{$firstPort}/?{$query}";
-
-        return "{$uri}#{$name}\r\n";
+        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        return "hysteria://{$remote}:{$firstPort}/?{$query}#{$name}\r\n";
     }
 
     public static function buildHysteria2Uri($password, $server)
     {
+        $server = ServerNormalizer::normalize($server);
         $remote = self::formatHost($server['host']);
         $name = self::encodeURIComponent($server['name']);
-
-        $parts = explode(",", $server['port']);
-        $firstPort = strpos($parts[0], '-') !== false ? explode('-', $parts[0])[0] : $parts[0];
-        $tlsSettings = $server['tls_settings'] ?? [];
-        $insecure = $server['insecure'] ?? ($tlsSettings['allow_insecure'] ?? 0);
-        $sni = $server['server_name'] ?? ($tlsSettings['server_name'] ?? '');
+        $firstPort = ServerNormalizer::firstPort($server);
+        $insecure = ServerNormalizer::allowInsecure($server) ? 1 : 0;
+        $sni = ServerNormalizer::serverName($server);
         $encodedPassword = rawurlencode($password);
 
         $params = [
             'insecure' => $insecure,
-            'sni' => $sni,
         ];
-        if (isset($server['obfs']) && isset($server['obfs_password'])) {
+        if ($sni !== '') {
+            $params['sni'] = $sni;
+        }
+        if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
             $params['obfs'] = $server['obfs'];
             $params['obfs-password'] = $server['obfs_password'];
         }
-        if (count($parts) !== 1 || strpos($parts[0], '-') !== false) {
-            $params['mport'] = (string)($server['mport'] ?? $server['port']);
+        $mport = ServerNormalizer::portHoppingRange($server);
+        if ($mport !== null) {
+            $params['mport'] = $mport;
         }
-        $query = http_build_query($params);
+        $echMode = ServerNormalizer::echMode($server);
+        if ($echMode === 'cloudflare') {
+            $params['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
+        } elseif ($echMode === 'custom') {
+            $echB64 = ServerNormalizer::echConfigBase64($server);
+            if ($echB64 !== null) {
+                $params['ech'] = $echB64;
+            }
+        }
+        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
         return "hysteria2://{$encodedPassword}@{$remote}:{$firstPort}/?{$query}#{$name}\r\n";
     }
 
     public static function buildTuicUri($password, $server)
     {
-        $tlsSettings = $server['tls_settings'] ?? ($server['tlsSettings'] ?? []);
+        $server = ServerNormalizer::normalize($server);
+        $alpn = ServerNormalizer::alpn($server, ['h3']);
         $config = [
-            'sni' => $server['server_name'] ?? $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '',
-            'alpn' => 'h3',
-            'congestion_control' => $server['congestion_control'] ?? 'bbr',
-            'allow_insecure' => $server['insecure'] ?? $tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0,
-            'disable_sni' => $server['disable_sni'] ?? 0,
-            'udp_relay_mode' => $server['udp_relay_mode'] ?? 'native',
+            'sni' => ServerNormalizer::serverName($server),
+            'alpn' => implode(',', $alpn),
+            'congestion_control' => !empty($server['congestion_control']) ? $server['congestion_control'] : 'bbr',
+            'allow_insecure' => ServerNormalizer::allowInsecure($server) ? 1 : 0,
+            'disable_sni' => !empty($server['disable_sni']) ? 1 : 0,
+            'udp_relay_mode' => !empty($server['udp_relay_mode']) ? $server['udp_relay_mode'] : 'native',
         ];
+        if (!empty($server['zero_rtt_handshake'])) {
+            $config['reduce_rtt'] = 1;
+        }
 
         $remote = self::formatHost($server['host']);
-        $port = $server['port'];
+        $port = ServerNormalizer::firstPort($server);
         $name = self::encodeURIComponent($server['name']);
 
-        $query = http_build_query($config);
+        $query = http_build_query($config, '', '&', PHP_QUERY_RFC3986);
         $encodedPassword = rawurlencode($password);
         return "tuic://{$encodedPassword}:{$encodedPassword}@{$remote}:{$port}?{$query}#{$name}\r\n";
     }
 
     public static function buildAnytlsUri($password, $server)
     {
-        // 与 buildVlessUri/buildVmessUri 对齐: 双 key fallback
-        $tlsSettings = $server['tls_settings'] ?? ($server['tlsSettings'] ?? []);
+        $server = ServerNormalizer::normalize($server);
+        $alpn = ServerNormalizer::alpn($server, ['h2', 'http/1.1']);
         $config = [
-            'type' => $server['network'] ?? 'tcp',
-            'insecure' => $server['insecure'] ?? ($tlsSettings['allow_insecure'] ?? $tlsSettings['allowInsecure'] ?? 0),
-            'fp' => $tlsSettings['fingerprint'] ?? 'chrome',
+            'insecure' => ServerNormalizer::allowInsecure($server) ? 1 : 0,
+            'fp' => ServerNormalizer::fingerprint($server, 'chrome'),
+            'alpn' => implode(',', $alpn),
         ];
-        $sni = $server['server_name'] ?? $tlsSettings['server_name'] ?? $tlsSettings['serverName'] ?? '';
+        $sni = ServerNormalizer::serverName($server);
         if ($sni !== '') {
             $config['sni'] = $sni;
         }
-        if (isset($server['tls']) && $server['tls'] == 2) {
-            $config['security'] = 'reality';
-            $config['pbk'] = $tlsSettings['public_key'] ?? $tlsSettings['publicKey'] ?? '';
-            $config['sid'] = $tlsSettings['short_id'] ?? $tlsSettings['shortId'] ?? '';
+        $echMode = ServerNormalizer::echMode($server);
+        if ($echMode === 'cloudflare') {
+            $config['ech'] = 'cloudflare-ech.com+https://doh.pub/dns-query';
+        } elseif ($echMode === 'custom') {
+            $echB64 = ServerNormalizer::echConfigBase64($server);
+            if ($echB64 !== null) {
+                $config['ech'] = $echB64;
+            }
         }
         $remote = self::formatHost($server['host']);
-        $port = $server['port'];
+        $port = ServerNormalizer::firstPort($server);
         $name = self::encodeURIComponent($server['name']);
-        if (isset($server['network']) && (isset($server['network_settings']) || isset($server['networkSettings']))) {
-            self::configureNetworkSettings($server, $config);
-        }
-        $query = http_build_query($config);
+        $query = http_build_query($config, '', '&', PHP_QUERY_RFC3986);
         return "anytls://" . rawurlencode($password) . "@{$remote}:{$port}/?{$query}#{$name}\r\n";
     }
 
     /**
-     * Generate ECH (Encrypted Client Hello) key pair for sing-box.
-     * Produces ech_key (MarshalECHKeys format, for server inbound)
-     * and ech_config (ECHConfigList, for client outbound).
+     * Generate ECH (Encrypted Client Hello) key pair aligned with Xray-core & RFC 9460.
+     * - ech_key: Xray ECHServerKeys (ConvertToGoECHKeys):
+     *     uint16_be(len(privKey)) || privKey(32B) || uint16_be(len(echConfig)) || echConfig
+     * - ech_config: RFC ECHConfigList:
+     *     uint16_be(len(echConfig)) || echConfig
      *
      * @param string $outerSni The cover/front domain for the outer ClientHello SNI (public_name).
-     *                         This is the FAKE domain visible to network observers.
-     *                         The real server_name is encrypted in the inner ClientHello.
      */
     public static function generateEchKeyPair($outerSni)
     {
         $privateKey = random_bytes(32);
-        $publicKey = sodium_crypto_scalarmult_base($privateKey);
+        $publicKey = SodiumCompat::crypto_scalarmult_base($privateKey);
 
         $configId = random_int(0, 255);
 
-        // ECHConfig contents per draft-ietf-tls-esni
-        $configData = pack('C', $configId);              // config_id
-        $configData .= pack('n', 0x0020);                // kem_id: DHKEM(X25519, HKDF-SHA256)
-        $configData .= pack('n', 32) . $publicKey;       // public_key with length prefix
+        // ECHConfig contents per RFC 9460 / draft-ietf-tls-esni
+        $configData = pack('C', $configId);                      // config_id
+        $configData .= pack('n', 0x0020);                        // kem_id: DHKEM(X25519, HKDF-SHA256)
+        $configData .= pack('n', 32) . $publicKey;               // public_key with length prefix
         // cipher suites: {HKDF-SHA256, AES-128-GCM}, {HKDF-SHA256, AES-256-GCM}, {HKDF-SHA256, ChaCha20-Poly1305}
         $suites = pack('nnnnnn', 0x0001, 0x0001, 0x0001, 0x0002, 0x0001, 0x0003);
         $configData .= pack('n', strlen($suites)) . $suites;
-        $configData .= pack('C', 0);                     // maximum_name_length
-        $configData .= pack('C', strlen($outerSni)) . $outerSni; // public_name (cover domain, NOT real SNI)
-        $configData .= pack('n', 0);                     // extensions (empty)
+        $configData .= pack('C', 0);                             // maximum_name_length
+        $configData .= pack('C', strlen($outerSni)) . $outerSni; // public_name (cover domain)
+        $configData .= pack('n', 0);                             // extensions (empty)
 
-        // ECHConfig = version(0xfe0d) + length + data
+        // Single RFC ECHConfig = version(0xfe0d) + length + contents
         $echConfig = pack('n', 0xfe0d) . pack('n', strlen($configData)) . $configData;
 
-        // ECHConfigList for client (no outer length prefix, per Go crypto/tls)
-        $echConfigList = $echConfig;
+        // Client ECHConfigList requires outer 2-byte big-endian length prefix per RFC 9460 & Go crypto/tls
+        $echConfigList = pack('n', strlen($echConfig)) . $echConfig;
 
-        // MarshalECHKeys for server: length-prefixed configs + key entries
-        $echKeys = pack('n', strlen($echConfig)) . $echConfig;
-        $echKeys .= pack('n', 1);                        // num_keys = 1
-        $echKeys .= pack('C', $configId);                // config_id
-        $echKeys .= pack('n', 32) . $privateKey;         // private key with length prefix
+        // Server ECHServerKeys per Xray-core ConvertToGoECHKeys:
+        // uint16_be(len(privKey)) || privKey || uint16_be(len(echConfig)) || echConfig
+        $echKeys = pack('n', strlen($privateKey)) . $privateKey
+            . pack('n', strlen($echConfig)) . $echConfig;
 
         return [
             'ech_key' => base64_encode($echKeys),

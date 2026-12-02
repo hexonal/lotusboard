@@ -67,10 +67,24 @@ class ServerController extends Controller
             $response['server_key'] = Helper::getServerKey($this->nodeInfo->created_at, 32);
         }
 
-        // 仅 hysteria 类协议有 ignore_client_bandwidth 语义,且 null 不应当 0 对待
+        // 显式对齐 v2node Hysteria2 语义: up==0&&down==0 时 v2node 自动走 BBR,
+        // 仅管理员显式开启 ignore_client_bandwidth 时才为 true (触发 force-brutal), 默认 false。
         $response['ignore_client_bandwidth'] = $this->nodeInfo->protocol === 'hysteria2'
-            && (int)$this->nodeInfo->up_mbps === 0
-            && (int)$this->nodeInfo->down_mbps === 0;
+            && !empty($this->nodeInfo->ignore_client_bandwidth);
+
+        $networkSettings = is_array($this->nodeInfo->network_settings) ? $this->nodeInfo->network_settings : [];
+        $trustedXff = $networkSettings['trusted_x_forwarded_for']
+            ?? ($networkSettings['trustedXForwardedFor'] ?? null);
+        if (is_array($trustedXff) && !empty($trustedXff)) {
+            $response['trusted_x_forwarded_for'] = array_values($trustedXff);
+        }
+
+        $quicParams = \App\Protocols\Support\ServerNormalizer::quicParams([
+            'network_settings' => $networkSettings,
+        ]);
+        if (!empty($quicParams)) {
+            $response['quic_params'] = $quicParams;
+        }
 
         $response['base_config'] = [
             'push_interval' => (int)config('v2board.server_push_interval', 60),
