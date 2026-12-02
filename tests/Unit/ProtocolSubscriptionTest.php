@@ -390,12 +390,21 @@ class ProtocolSubscriptionTest extends TestCase
         $this->assertSame('prefer_ipv4', $sbTemplate['dns']['strategy']);
         $this->assertSame('https', $sbTemplate['dns']['servers'][1]['type']);
         $this->assertTrue($sbTemplate['experimental']['cache_file']['store_rdrc']);
+        foreach ($sbTemplate['route']['rule_set'] as $rs) {
+            $this->assertSame('24h', $rs['update_interval'] ?? null);
+        }
+        $sbOldTemplate = json_decode(file_get_contents(dirname(__DIR__, 2) . '/resources/rules/default.sing-box.old.json'), true);
+        foreach ($sbOldTemplate['route']['rule_set'] as $rs) {
+            $this->assertSame('24h', $rs['update_interval'] ?? null);
+        }
 
         $metaTemplate = file_get_contents(dirname(__DIR__, 2) . '/resources/rules/default.meta.yaml');
         $this->assertStringContainsString('tcp-concurrent: true', $metaTemplate);
         $this->assertStringContainsString('unified-delay: true', $metaTemplate);
         $this->assertStringContainsString('respect-rules: true', $metaTemplate);
         $this->assertStringContainsString('cache-algorithm: arc', $metaTemplate);
+        $this->assertStringContainsString('geo-auto-update: true', $metaTemplate);
+        $this->assertStringContainsString('geo-update-interval: 24', $metaTemplate);
 
         // ClashMeta template lookup MUST prefer all custom.* before any default.*
         $tmpRoot = sys_get_temp_dir() . '/lotus-clashmeta-tpl-' . bin2hex(random_bytes(6));
@@ -424,13 +433,17 @@ class ProtocolSubscriptionTest extends TestCase
         }
 
         $surgeTemplate = file_get_contents(dirname(__DIR__, 2) . '/resources/rules/default.surge.conf');
+        $this->assertStringStartsWith('#!MANAGED-CONFIG $subs_link interval=86400', $surgeTemplate);
         $this->assertStringContainsString('network-framework = true', $surgeTemplate);
         $this->assertStringNotContainsString('unpkg.zhimg.com', $surgeTemplate);
+
+        $surfboardTemplate = file_get_contents(dirname(__DIR__, 2) . '/resources/rules/default.surfboard.conf');
+        $this->assertStringStartsWith('#!MANAGED-CONFIG $subs_link interval=86400', $surfboardTemplate);
 
         // Shadowrocket default template MUST start with #!MANAGED-CONFIG (required by Shadowrocket & bluegreen/verify.php)
         $srTemplate = file_get_contents(dirname(__DIR__, 2) . '/resources/rules/default.shadowrocket.conf');
         $this->assertNotFalse($srTemplate);
-        $this->assertStringStartsWith('#!MANAGED-CONFIG $subs_link', $srTemplate);
+        $this->assertStringStartsWith('#!MANAGED-CONFIG $subs_link interval=86400', $srTemplate);
         $this->assertStringContainsString('fallback-dns-server', $srTemplate);
 
         // Shadowrocket TUIC alpn must emit a single token without breaking comma-separated INI lines
