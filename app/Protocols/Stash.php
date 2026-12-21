@@ -324,11 +324,7 @@ class Stash
             }
         } elseif ($network === 'xhttp') {
             $array['network'] = 'xhttp';
-            $xhttpOpts = [];
-            if (!empty($ns['mode'])) $xhttpOpts['mode'] = $ns['mode'];
-            if (!empty($ns['path'])) $xhttpOpts['path'] = $ns['path'];
-            if (!empty($ns['host'])) $xhttpOpts['host'] = $ns['host'];
-            $array['xhttp-opts'] = $xhttpOpts;
+            $array['xhttp-opts'] = self::buildXhttpOpts($ns);
         }
 
         $encryption = ServerNormalizer::vlessEncryptionString($server);
@@ -337,6 +333,132 @@ class Stash
         }
 
         return $array;
+    }
+
+    private static function buildXhttpReuseSettings(array $xmux): array
+    {
+        $reuse = [];
+        if (isset($xmux['maxConnections']) && $xmux['maxConnections'] !== '') {
+            $reuse['max-connections'] = (string)$xmux['maxConnections'];
+        }
+        if (isset($xmux['maxConcurrency']) && $xmux['maxConcurrency'] !== '') {
+            $reuse['max-concurrency'] = (string)$xmux['maxConcurrency'];
+        }
+        if (isset($xmux['cMaxReuseTimes']) && $xmux['cMaxReuseTimes'] !== '') {
+            $reuse['c-max-reuse-times'] = (string)$xmux['cMaxReuseTimes'];
+        }
+        if (isset($xmux['hMaxRequestTimes']) && $xmux['hMaxRequestTimes'] !== '') {
+            $reuse['h-max-request-times'] = (string)$xmux['hMaxRequestTimes'];
+        }
+        if (isset($xmux['hMaxReusableSecs']) && $xmux['hMaxReusableSecs'] !== '') {
+            $reuse['h-max-reusable-secs'] = (string)$xmux['hMaxReusableSecs'];
+        }
+        if (isset($xmux['hKeepAlivePeriod']) && $xmux['hKeepAlivePeriod'] !== '') {
+            $reuse['h-keep-alive-period'] = (int)$xmux['hKeepAlivePeriod'];
+        }
+        return $reuse;
+    }
+
+    private static function buildXhttpOpts(array $ns): array
+    {
+        $opts = [];
+        if (isset($ns['path']) && $ns['path'] !== '') $opts['path'] = $ns['path'];
+        if (isset($ns['host']) && $ns['host'] !== '') $opts['host'] = $ns['host'];
+        if (isset($ns['mode']) && $ns['mode'] !== '') $opts['mode'] = $ns['mode'];
+
+        $extra = is_array($ns['extra'] ?? null) ? $ns['extra'] : [];
+        if (!empty($extra)) {
+            if (!empty($extra['headers']) && is_array($extra['headers'])) {
+                $opts['headers'] = $extra['headers'];
+            }
+            if (array_key_exists('noGRPCHeader', $extra)) {
+                $opts['no-grpc-header'] = (bool)$extra['noGRPCHeader'];
+            }
+            $strMap = [
+                'xPaddingBytes' => 'x-padding-bytes',
+                'xPaddingPlacement' => 'x-padding-placement',
+                'xPaddingMethod' => 'x-padding-method',
+                'xPaddingKey' => 'x-padding-key',
+                'xPaddingHeader' => 'x-padding-header',
+                'scMaxEachPostBytes' => 'sc-max-each-post-bytes',
+                'scMinPostsIntervalMs' => 'sc-min-posts-interval-ms',
+                'uplinkHTTPMethod' => 'uplink-http-method',
+                'uplinkDataPlacement' => 'uplink-data-placement',
+                'uplinkDataKey' => 'uplink-data-key',
+                'uplinkChunkSize' => 'uplink-chunk-size',
+                'sessionPlacement' => 'session-placement',
+                'sessionKey' => 'session-key',
+                'sessionTable' => 'session-table',
+                'sessionLength' => 'session-length',
+                'seqPlacement' => 'seq-placement',
+                'seqKey' => 'seq-key',
+            ];
+            foreach ($strMap as $src => $dst) {
+                if (isset($extra[$src]) && $extra[$src] !== '') {
+                    $opts[$dst] = (string)$extra[$src];
+                }
+            }
+            if (array_key_exists('xPaddingObfsMode', $extra)) {
+                $opts['x-padding-obfs-mode'] = (bool)$extra['xPaddingObfsMode'];
+            }
+            if (!empty($extra['xmux']) && is_array($extra['xmux'])) {
+                $reuse = self::buildXhttpReuseSettings($extra['xmux']);
+                if (!empty($reuse)) {
+                    $opts['reuse-settings'] = $reuse;
+                }
+            }
+            if (!empty($extra['downloadSettings']) && is_array($extra['downloadSettings'])) {
+                $dl = $extra['downloadSettings'];
+                $dlOpts = [];
+                if (!empty($dl['address'])) $dlOpts['server'] = (string)$dl['address'];
+                if (!empty($dl['port'])) $dlOpts['port'] = (int)$dl['port'];
+                $dlSecurity = (string)($dl['security'] ?? '');
+                if ($dlSecurity === 'tls' || $dlSecurity === 'reality') {
+                    $dlOpts['tls'] = true;
+                }
+                // Stash uses `sni` (unlike Mihomo's `servername`) in download-settings
+                if (!empty($dl['tlsSettings']['serverName'])) {
+                    $dlOpts['sni'] = (string)$dl['tlsSettings']['serverName'];
+                } elseif (!empty($dl['realitySettings']['serverName'])) {
+                    $dlOpts['sni'] = (string)$dl['realitySettings']['serverName'];
+                }
+                if (isset($dl['tlsSettings']['allowInsecure'])) {
+                    $dlOpts['skip-cert-verify'] = (bool)$dl['tlsSettings']['allowInsecure'];
+                }
+                if (!empty($dl['tlsSettings']['alpn']) && is_array($dl['tlsSettings']['alpn'])) {
+                    $dlOpts['alpn'] = array_values($dl['tlsSettings']['alpn']);
+                }
+                if (!empty($dl['tlsSettings']['fingerprint'])) {
+                    $dlOpts['client-fingerprint'] = (string)$dl['tlsSettings']['fingerprint'];
+                }
+                if ($dlSecurity === 'reality' && !empty($dl['realitySettings']) && is_array($dl['realitySettings'])) {
+                    $dlReality = [
+                        'public-key' => (string)($dl['realitySettings']['publicKey'] ?? $dl['realitySettings']['public_key'] ?? ''),
+                        'short-id' => (string)($dl['realitySettings']['shortId'] ?? $dl['realitySettings']['short_id'] ?? ''),
+                    ];
+                    if (!empty($dl['realitySettings']['fingerprint'])) {
+                        $dlOpts['client-fingerprint'] = (string)$dl['realitySettings']['fingerprint'];
+                    }
+                    $dlOpts['reality-opts'] = $dlReality;
+                }
+                if (!empty($dl['xhttpSettings']['path'])) $dlOpts['path'] = (string)$dl['xhttpSettings']['path'];
+                if (!empty($dl['xhttpSettings']['host'])) $dlOpts['host'] = (string)$dl['xhttpSettings']['host'];
+                if (!empty($dl['xhttpSettings']['extra']['headers']) && is_array($dl['xhttpSettings']['extra']['headers'])) {
+                    $dlOpts['headers'] = $dl['xhttpSettings']['extra']['headers'];
+                }
+                if (!empty($dl['xhttpSettings']['extra']['xmux']) && is_array($dl['xhttpSettings']['extra']['xmux'])) {
+                    $dlReuse = self::buildXhttpReuseSettings($dl['xhttpSettings']['extra']['xmux']);
+                    if (!empty($dlReuse)) {
+                        $dlOpts['reuse-settings'] = $dlReuse;
+                    }
+                }
+                if (!empty($dlOpts)) {
+                    $opts['download-settings'] = $dlOpts;
+                }
+            }
+        }
+
+        return $opts;
     }
 
     public static function buildTrojan($password, $server)

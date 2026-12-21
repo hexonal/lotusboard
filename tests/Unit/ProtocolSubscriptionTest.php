@@ -329,6 +329,58 @@ class ProtocolSubscriptionTest extends TestCase
         $this->assertStringContainsString('upload-bandwidth=50', $srHy2);
         $this->assertStringContainsString('fast-open=true', $srHy2);
 
+        // Stash full XHTTP support (padding, layout, reuse-settings/XMUX, download-settings with sni)
+        $stashXhttp = Stash::buildVless($uuid, [
+            'type' => 'vless', 'name' => 'S-XHTTP', 'host' => 'up.example.com', 'port' => 443,
+            'tls' => 1, 'network' => 'xhttp',
+            'tls_settings' => ['server_name' => 'up.example.com', 'alpn' => ['h3']],
+            'network_settings' => [
+                'mode' => 'packet-up',
+                'path' => '/xhttp',
+                'host' => 'up.example.com',
+                'extra' => [
+                    'headers' => ['User-Agent' => 'CustomUA'],
+                    'noGRPCHeader' => true,
+                    'xPaddingBytes' => '100-1000',
+                    'xPaddingObfsMode' => true,
+                    'scMaxEachPostBytes' => '1000000',
+                    'scMinPostsIntervalMs' => '30',
+                    'uplinkHTTPMethod' => 'POST',
+                    'uplinkDataPlacement' => 'header',
+                    'uplinkDataKey' => 'X-Uplink',
+                    'uplinkChunkSize' => '3000-4000',
+                    'sessionPlacement' => 'header',
+                    'sessionKey' => 'X-Session-Id',
+                    'xmux' => [
+                        'maxConcurrency' => '16',
+                        'cMaxReuseTimes' => '64',
+                        'hKeepAlivePeriod' => 60,
+                    ],
+                    'downloadSettings' => [
+                        'address' => 'dl.example.com',
+                        'port' => 443,
+                        'security' => 'tls',
+                        'tlsSettings' => ['serverName' => 'dl.example.com', 'alpn' => ['h2']],
+                        'xhttpSettings' => [
+                            'path' => '/dl',
+                            'host' => 'dl.example.com',
+                            'extra' => ['xmux' => ['maxConcurrency' => '32']],
+                        ],
+                    ],
+                ],
+            ],
+        ]);
+        $this->assertSame('xhttp', $stashXhttp['network']);
+        $this->assertSame('packet-up', $stashXhttp['xhttp-opts']['mode']);
+        $this->assertSame('100-1000', $stashXhttp['xhttp-opts']['x-padding-bytes']);
+        $this->assertTrue($stashXhttp['xhttp-opts']['no-grpc-header']);
+        $this->assertSame('16', $stashXhttp['xhttp-opts']['reuse-settings']['max-concurrency']);
+        $this->assertSame(60, $stashXhttp['xhttp-opts']['reuse-settings']['h-keep-alive-period']);
+        $this->assertSame('dl.example.com', $stashXhttp['xhttp-opts']['download-settings']['server']);
+        $this->assertSame('dl.example.com', $stashXhttp['xhttp-opts']['download-settings']['sni']);
+        $this->assertArrayNotHasKey('servername', $stashXhttp['xhttp-opts']['download-settings']);
+        $this->assertSame('32', $stashXhttp['xhttp-opts']['download-settings']['reuse-settings']['max-concurrency']);
+
         // Incompatible node filtering
         $this->assertFalse(ClashMeta::isSupported(['type' => 'vless', 'finalmask_tcp' => 'xmc']));
         $this->assertFalse(ClashMeta::isSupported(['type' => 'anytls', 'tls' => 2]));
