@@ -466,6 +466,16 @@ class Stash
         if ($cwnd !== null) {
             $array['cwnd'] = $cwnd;
         }
+        $tfo = ServerNormalizer::tfo($server);
+        if ($tfo !== null) {
+            $array['fast-open'] = $tfo;
+        }
+        if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
+            $array['up-speed'] = (int)$server['down_mbps'];
+        }
+        if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
+            $array['down-speed'] = (int)$server['up_mbps'];
+        }
         if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
             $array['obfs'] = $server['obfs'];
             $array['obfs-password'] = $server['obfs_password'];

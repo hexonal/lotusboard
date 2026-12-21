@@ -243,6 +243,12 @@ class Shadowrocket
         if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
             $config[] = "download-bandwidth={$server['up_mbps']}";
         }
+        if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
+            $config[] = "upload-bandwidth={$server['down_mbps']}";
+        }
+        if (ServerNormalizer::tfo($server) === true) {
+            $config[] = 'fast-open=true';
+        }
         $config[] = 'udp-relay=true';
         return implode(',', $config) . "\r\n";
     }

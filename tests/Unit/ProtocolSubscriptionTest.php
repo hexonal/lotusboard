@@ -302,6 +302,33 @@ class ProtocolSubscriptionTest extends TestCase
         $stashTuic = Stash::buildTuic($uuid, ['type' => 'tuic', 'name' => 'S-Tuic', 'host' => 't.com', 'port' => 443]);
         $this->assertSame(10000, $stashTuic['heartbeat-interval']);
 
+        // Stash & Shadowrocket Hysteria2 bandwidth (up/down Brutal) + port hopping + obfs
+        $stashHy2 = Stash::buildHysteria2($uuid, [
+            'type' => 'hysteria2', 'name' => 'S-Hy2', 'host' => 'hy2.example.com',
+            'port' => '30000-35000', 'mport' => '30000-35000',
+            'obfs' => 'salamander', 'obfs_password' => 'secret',
+            'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
+            'network_settings' => ['hop_interval' => 30, 'tfo' => true],
+        ]);
+        $this->assertSame(30000, $stashHy2['port']);
+        $this->assertSame('30000-35000', $stashHy2['ports']);
+        $this->assertSame(30, $stashHy2['hop-interval']);
+        $this->assertSame(50, $stashHy2['up-speed']);
+        $this->assertSame(100, $stashHy2['down-speed']);
+        $this->assertTrue($stashHy2['fast-open']);
+
+        $srHy2 = Shadowrocket::buildHysteria2($uuid, [
+            'type' => 'hysteria2', 'name' => 'SR-Hy2', 'host' => 'hy2.example.com',
+            'port' => '30000-35000', 'mport' => '30000-35000',
+            'obfs' => 'salamander', 'obfs_password' => 'secret',
+            'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
+            'network_settings' => ['tfo' => true],
+        ]);
+        $this->assertStringContainsString('mport=30000-35000', $srHy2);
+        $this->assertStringContainsString('download-bandwidth=100', $srHy2);
+        $this->assertStringContainsString('upload-bandwidth=50', $srHy2);
+        $this->assertStringContainsString('fast-open=true', $srHy2);
+
         // Incompatible node filtering
         $this->assertFalse(ClashMeta::isSupported(['type' => 'vless', 'finalmask_tcp' => 'xmc']));
         $this->assertFalse(ClashMeta::isSupported(['type' => 'anytls', 'tls' => 2]));
