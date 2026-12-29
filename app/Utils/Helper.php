@@ -542,6 +542,16 @@ class Helper
         $mport = ServerNormalizer::portHoppingRange($server);
         if ($mport !== null) {
             $params['mport'] = $mport;
+            $params['hop_interval'] = ServerNormalizer::hopIntervalSeconds($server, 30);
+        }
+        // Client-perspective bandwidth: server down_mbps -> client upmbps, server up_mbps -> client downmbps.
+        $upMbps = (int)($server['down_mbps'] ?? 0);
+        if ($upMbps > 0) {
+            $params['upmbps'] = $upMbps;
+        }
+        $downMbps = (int)($server['up_mbps'] ?? 0);
+        if ($downMbps > 0) {
+            $params['downmbps'] = $downMbps;
         }
         $echMode = ServerNormalizer::echMode($server);
         if ($echMode === 'cloudflare') {

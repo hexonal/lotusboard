@@ -46,6 +46,11 @@ class TrafficAndSecurityTest extends TestCase
         Facade::clearResolvedInstances();
         Facade::setFacadeApplication($this->app);
 
+        // Bind container stubs so Laravel 8 Facade::shouldReceive() resolves mockable roots cleanly.
+        $this->app->instance('redis', new \stdClass());
+        $this->app->instance('db', new \stdClass());
+        $this->app->instance('log', new \stdClass());
+
         $responseFactory = Mockery::mock(ResponseFactory::class);
         $responseFactory->shouldReceive('make')->andReturnUsing(function ($body, $status = 200, $headers = []) {
             return new Response($body, $status, $headers);
@@ -381,9 +386,13 @@ class TrafficAndSecurityTest extends TestCase
     {
         $config = require dirname(__DIR__, 2) . '/config/horizon.php';
         $this->assertGreaterThanOrEqual(128, $config['memory_limit']);
+        $this->assertArrayHasKey('defaults', $config);
+        $this->assertSame([], $config['defaults']);
         $this->assertArrayHasKey('production', $config['environments']);
         $this->assertArrayHasKey('local', $config['environments']);
         $this->assertSame($config['environments']['local'], $config['environments']['production']);
+        $this->assertSame('simple', $config['environments']['production']['V2board']['balance']);
+        $this->assertArrayNotHasKey('supervisor-1', $config['environments']['production']);
 
         $cacheConfig = require dirname(__DIR__, 2) . '/config/cache.php';
         $this->assertSame('default', $cacheConfig['stores']['redis']['lock_connection']);

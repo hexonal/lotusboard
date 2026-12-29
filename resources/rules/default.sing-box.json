@@ -37,7 +37,7 @@
             "type": "tun",
             "address": [
                 "172.19.0.1/30",
-                "2001:0470:f9da:fdfa::1/64"
+                "fdfe:dcba:9876::1/126"
             ],
             "auto_route": true,
             "mtu": 1500,
@@ -137,24 +137,24 @@
                 "tag": "geoip-cn",
                 "type": "remote",
                 "format": "binary",
-                "url": "https://raw.githubusercontent.com/Loyalsoldier/geoip/release/srs/cn.srs",
-                "download_detour": "节点选择",
+                "url": "https://cdn.jsdelivr.net/gh/Loyalsoldier/geoip@release/srs/cn.srs",
+                "download_detour": "DIRECT",
                 "update_interval": "24h"
             },
             {
                 "tag": "geosite-cn",
                 "type": "remote",
                 "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
-                "download_detour": "节点选择",
+                "url": "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+                "download_detour": "DIRECT",
                 "update_interval": "24h"
             },
             {
                 "tag": "category-ads-all",
                 "type": "remote",
                 "format": "binary",
-                "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
-                "download_detour": "节点选择",
+                "url": "https://cdn.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs",
+                "download_detour": "DIRECT",
                 "update_interval": "24h"
             }
         ]
@@ -165,9 +165,7 @@
             "store_rdrc": true
         },
         "clash_api": {
-            "default_mode": "海外代理",
-            "external_controller": "127.0.0.1:9090",
-            "secret": ""
+            "default_mode": "海外代理"
         }
     }
 }

@@ -40,7 +40,6 @@ class UniProxyController extends Controller
     // 后端获取用户
     public function user(Request $request)
     {
-        ini_set('memory_limit', -1);
         Cache::put(CacheKey::get('SERVER_' . strtoupper($this->nodeType) . '_LAST_CHECK_AT', $this->nodeInfo->id), time(), 3600);
 
         $isMsgpack = strpos((string)$request->header('X-Response-Format', ''), 'msgpack') !== false;
@@ -48,7 +47,7 @@ class UniProxyController extends Controller
         $groupIds = array_values(array_unique(array_map('intval', (array)$this->nodeInfo->group_id)));
         sort($groupIds, SORT_NUMERIC);
 
-        $ttl = (int)config('v2board.server_user_cache_ttl', 15);
+        $ttl = (int)config('v2board.server_user_cache_ttl', 30);
         $buildPayload = function () use ($groupIds, $isMsgpack) {
             $users = $this->serverService->getAvailableUsersForNode($groupIds);
             $data = ['users' => $users];
@@ -73,7 +72,7 @@ class UniProxyController extends Controller
 
         $eTag = $payload['etag'];
         if ($this->ifNoneMatchHit($request, $eTag)) {
-            abort(304);
+            return response('', 304)->header('ETag', "\"{$eTag}\"");
         }
 
         $contentType = $isMsgpack ? 'application/x-msgpack' : 'application/json';
@@ -115,23 +114,43 @@ class UniProxyController extends Controller
     public function alivelist(Request $request)
     {
         $deviceLimitMode = (int)config('v2board.device_limit_mode', 0);
-        // device_limit_mode 进入 cache key 防止模式切换污染；TTL 缩短到 5s 减少踢人/解禁的体验滞后
-        $alive = Cache::remember('ALIVE_LIST_M' . $deviceLimitMode, 5, function () {
+        // Two-tier cache:
+        // Tier 1 (longer TTL, invalidated on Admin/Staff device_limit updates) caches the slow DB lookup of device-limited user IDs.
+        // Tier 2 (5s TTL) caches fast local Redis alive-IP counts only when device-limited users exist.
+        $usersTtl = (int)config('v2board.device_limit_users_cache_ttl', 60);
+        $resolveDeviceLimitedUserIds = static function (): array {
             $userService = new UserService();
             $users = $userService->getDeviceLimitedUsers();
-
             if ($users->isEmpty()) {
                 return [];
             }
-
-            $userIds = [];
+            $ids = [];
             foreach ($users as $user) {
-                $userIds[] = (int)$user->id;
+                $ids[] = (int)$user->id;
             }
+            return $ids;
+        };
 
-            return AliveIpService::getAliveCounts($userIds);
-        });
-        return response()->json(['alive' => (object)$alive]);
+        $userIds = $usersTtl > 0
+            ? (array)Cache::remember('DEVICE_LIMITED_USER_IDS_V1', $usersTtl, $resolveDeviceLimitedUserIds)
+            : $resolveDeviceLimitedUserIds();
+
+        if (empty($userIds)) {
+            $alive = [];
+        } else {
+            $alive = Cache::remember('ALIVE_LIST_M' . $deviceLimitMode, 5, static function () use ($userIds) {
+                return AliveIpService::getAliveCounts($userIds);
+            });
+        }
+
+        $body = json_encode(['alive' => (object)$alive]);
+        $eTag = sha1($body);
+        if ($this->ifNoneMatchHit($request, $eTag)) {
+            return response('', 304)->header('ETag', "\"{$eTag}\"");
+        }
+
+        return response($body, 200, ['Content-Type' => 'application/json'])
+            ->header('ETag', "\"{$eTag}\"");
     }
 
     // 后端提交在线数据
@@ -256,7 +275,7 @@ class UniProxyController extends Controller
         }
         $eTag = sha1(json_encode($response));
         if ($this->ifNoneMatchHit($request, $eTag)) {
-            abort(304);
+            return response('', 304)->header('ETag', "\"{$eTag}\"");
         }
 
         return response($response)->header('ETag', "\"{$eTag}\"");

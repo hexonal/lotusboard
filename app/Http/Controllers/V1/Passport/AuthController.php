@@ -59,8 +59,8 @@ class AuthController extends Controller
                 abort(500, __('You must use the invitation code to register'));
             }
         }
-        $email = $request->input('email');
-        $cacheKeyEmail = is_string($email) ? strtolower(trim($email)) : '';
+        $email = self::normalizeEmail($request->input('email'));
+        $cacheKeyEmail = $email;
         if ((int)config('v2board.email_verify', 0)) {
             $inputCode = $request->input('email_code');
             if (!is_string($inputCode) || !preg_match('/^\d{6}$/', $inputCode)) {
@@ -136,12 +136,23 @@ class AuthController extends Controller
         ]);
     }
 
+    /**
+     * Normalize email for case-insensitive lookup and brute-force cache keys
+     * (MySQL v2_user.email uses utf8mb3_general_ci; raw casing would bypass rate limits).
+     */
+    public static function normalizeEmail($email): string
+    {
+        return is_string($email) ? strtolower(trim($email)) : '';
+    }
+
     public function login(AuthLogin $request)
     {
-        $email = $request->input('email');
-        $password = $request->input('password');
+        $email = self::normalizeEmail($request->input('email'));
+        $password = (string)$request->input('password', '');
+        $passwordLimitEnable = (int)config('v2board.password_limit_enable', 1);
+        $passwordErrorCount = 0;
 
-        if ((int)config('v2board.password_limit_enable', 1)) {
+        if ($passwordLimitEnable) {
             $passwordErrorCount = (int)Cache::get(CacheKey::get('PASSWORD_ERROR_LIMIT', $email), 0);
             if ($passwordErrorCount >= (int)config('v2board.password_limit_count', 5)) {
                 abort(500, __('There are too many password errors, please try again after :minute minutes.', [
@@ -152,6 +163,15 @@ class AuthController extends Controller
 
         $user = User::where('email', $email)->first();
         if (!$user) {
+            // Equalize timing and count non-existent emails against PASSWORD_ERROR_LIMIT to prevent account enumeration.
+            password_verify($password, '$2y$10$usesomesillystringfore7hnbRJHxXVLeakoG8K30oukPsA.ztMG');
+            if ($passwordLimitEnable) {
+                Cache::put(
+                    CacheKey::get('PASSWORD_ERROR_LIMIT', $email),
+                    $passwordErrorCount + 1,
+                    60 * (int)config('v2board.password_limit_expire', 60)
+                );
+            }
             abort(500, __('Incorrect email or password'));
         }
         if (!Helper::multiPasswordVerify(
@@ -160,14 +180,18 @@ class AuthController extends Controller
             $password,
             $user->password)
         ) {
-            if ((int)config('v2board.password_limit_enable', 1)) {
+            if ($passwordLimitEnable) {
                 Cache::put(
                     CacheKey::get('PASSWORD_ERROR_LIMIT', $email),
-                    (int)$passwordErrorCount + 1,
+                    $passwordErrorCount + 1,
                     60 * (int)config('v2board.password_limit_expire', 60)
                 );
             }
             abort(500, __('Incorrect email or password'));
+        }
+
+        if ($passwordLimitEnable && $passwordErrorCount > 0) {
+            Cache::forget(CacheKey::get('PASSWORD_ERROR_LIMIT', $email));
         }
 
         if ($user->banned) {
@@ -217,7 +241,8 @@ class AuthController extends Controller
 
     public function getQuickLoginUrl(Request $request)
     {
-        $authorization = $request->input('auth_data') ?? $request->header('authorization');
+        // Do not read JWT from URL query string (?auth_data=...) to prevent access-log leaks.
+        $authorization = $request->header('authorization') ?? $request->post('auth_data');
         if (!$authorization) abort(403, '未登录或登陆已过期');
 
         $user = AuthService::decryptAuthData($authorization);

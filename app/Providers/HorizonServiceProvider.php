@@ -26,18 +26,28 @@ class HorizonServiceProvider extends HorizonApplicationServiceProvider
     }
 
     /**
-     * Register the Horizon gate.
+     * Configure Horizon authorization so `/monitor*` ALWAYS requires an authenticated
+     * admin injected by the `admin` middleware — eliminating both the `APP_ENV=local`
+     * auto-allow bypass and 403 breakage when switching production to `APP_ENV=production`.
      *
-     * This gate determines who can access Horizon in non-local environments.
+     * @return void
+     */
+    protected function authorization()
+    {
+        Horizon::auth(function ($request) {
+            return is_array($request->user) && !empty($request->user['is_admin']);
+        });
+    }
+
+    /**
+     * Register the Horizon gate.
      *
      * @return void
      */
     protected function gate()
     {
-        Gate::define('viewHorizon', function ($user) {
-            return in_array($user->email, [
-                //
-            ]);
+        Gate::define('viewHorizon', function ($user = null) {
+            return is_array($user) ? !empty($user['is_admin']) : (!empty($user->is_admin));
         });
     }
 }

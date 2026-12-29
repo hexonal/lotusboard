@@ -12,11 +12,11 @@ $supervisorDefaults = [
         'send_email_mass',
         'send_telegram',
     ],
-    'balance' => 'auto',
+    'balance' => 'simple',
     'minProcesses' => (int)env('HORIZON_MIN_PROCESSES', 1),
-    'maxProcesses' => (int)env('HORIZON_MAX_PROCESSES', 10),
+    'maxProcesses' => (int)env('HORIZON_MAX_PROCESSES', 6),
     'tries' => 1,
-    'balanceCooldown' => 3,
+    'balanceCooldown' => 10,
 ];
 
 return [
@@ -180,6 +180,10 @@ return [
     | queued jobs and will be provisioned by Horizon during deployment.
     |
     */
+
+    // Explicitly clear vendor defaults so Horizon does not spawn the phantom
+    // `supervisor-1` (queue=default) worker alongside `V2board`.
+    'defaults' => [],
 
     'environments' => [
         'production' => [

@@ -104,9 +104,10 @@ class Loon
     {
         $server = ServerNormalizer::normalize($server);
         $password = ServerNormalizer::ss2022Password((string)$password, $server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=Shadowsocks",
+            "{$name}=Shadowsocks",
             $server['host'],
             $server['port'],
             $server['cipher'],
@@ -134,9 +135,10 @@ class Loon
         $server = ServerNormalizer::normalize($server);
         $ns = ServerNormalizer::networkSettings($server);
         $network = $server['network'] ?? 'tcp';
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=vmess",
+            "{$name}=vmess",
             "{$server['host']}",
             "{$server['port']}",
             $ns['security'] ?? 'auto',
@@ -188,9 +190,10 @@ class Loon
         $network = $server['network'] ?? 'tcp';
         $tlsMode = ServerNormalizer::tlsMode($server);
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=VLESS",
+            "{$name}=VLESS",
             "{$server['host']}",
             "{$server['port']}",
             "\"{$uuid}\"",
@@ -286,9 +289,10 @@ class Loon
         $ns = ServerNormalizer::networkSettings($server);
         $network = $server['network'] ?? 'tcp';
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=trojan",
+            "{$name}=trojan",
             "{$server['host']}",
             "{$server['port']}",
             "\"{$password}\"",
@@ -342,9 +346,10 @@ class Loon
         $firstPort = ServerNormalizer::firstPort($server);
         $sni = ServerNormalizer::serverName($server);
         $alpn = ServerNormalizer::alpn($server, ['h3']);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=Hysteria2",
+            "{$name}=Hysteria2",
             "{$server['host']}",
             "{$firstPort}",
             "\"{$password}\"",
@@ -356,7 +361,8 @@ class Loon
         $config[] = 'alpn="' . $alpn[0] . '"';
 
         if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
-            $config[] = "salamander-password={$server['obfs_password']}";
+            $escapedObfsPwd = str_replace('"', '\\"', (string)$server['obfs_password']);
+            $config[] = "salamander-password=\"{$escapedObfsPwd}\"";
         }
 
         $hopping = ServerNormalizer::portHoppingRange($server);
@@ -369,9 +375,14 @@ class Loon
             }
         }
 
+        // Server up_mbps -> client download-bandwidth; server down_mbps -> client upload-bandwidth.
         $downMbps = (int)($server['up_mbps'] ?? 0);
         if ($downMbps > 0) {
             $config[] = "download-bandwidth={$downMbps}";
+        }
+        $upMbps = (int)($server['down_mbps'] ?? 0);
+        if ($upMbps > 0) {
+            $config[] = "upload-bandwidth={$upMbps}";
         }
 
         $config[] = 'skip-cert-verify=' . (ServerNormalizer::allowInsecure($server) ? 'true' : 'false');
@@ -387,9 +398,10 @@ class Loon
         $firstPort = ServerNormalizer::firstPort($server);
         $sni = ServerNormalizer::serverName($server);
         $alpn = ServerNormalizer::alpn($server, ['h3']);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=TUIC",
+            "{$name}=TUIC",
             "{$server['host']}",
             "{$firstPort}",
             "uuid=\"{$uuid}\"",
@@ -409,9 +421,10 @@ class Loon
     {
         $server = ServerNormalizer::normalize($server);
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=AnyTLS",
+            "{$name}=AnyTLS",
             "{$server['host']}",
             "{$server['port']}",
             "\"{$password}\"",

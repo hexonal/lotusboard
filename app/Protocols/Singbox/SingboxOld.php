@@ -333,7 +333,6 @@ class SingboxOld
             'tag' => $server['name'],
             'type' => 'hysteria2',
             'server' => $server['host'],
-            'server_port' => ServerNormalizer::firstPort($server),
             'password' => $password,
             'tls' => [
                 'enabled' => true,
@@ -341,11 +340,24 @@ class SingboxOld
                 'server_name' => ServerNormalizer::serverName($server),
             ],
         ];
+        $hopping = ServerNormalizer::portHoppingRange($server);
+        if ($hopping !== null) {
+            $array['server_ports'] = ServerNormalizer::singboxServerPorts($hopping);
+            $array['hop_interval'] = ServerNormalizer::hopIntervalSeconds($server, 30) . 's';
+        } else {
+            $array['server_port'] = ServerNormalizer::firstPort($server);
+        }
         if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
             $array['obfs'] = [
                 'type' => $server['obfs'],
                 'password' => $server['obfs_password'],
             ];
+        }
+        if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
+            $array['up_mbps'] = (int)$server['down_mbps'];
+        }
+        if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
+            $array['down_mbps'] = (int)$server['up_mbps'];
         }
         return $array;
     }

@@ -17,10 +17,19 @@ class DeploymentConfigTest extends TestCase
 {
     private $root;
     private $previous;
+    private $previousConfigCacheEnv;
+    private $previousConfigCacheServer;
+    private $previousConfigCacheGetenv;
 
     protected function setUp(): void
     {
         $this->previous = getenv('APP_DISABLE_CONFIG_CACHE');
+        $this->previousConfigCacheGetenv = getenv('APP_CONFIG_CACHE');
+        $this->previousConfigCacheEnv = $_ENV['APP_CONFIG_CACHE'] ?? null;
+        $this->previousConfigCacheServer = $_SERVER['APP_CONFIG_CACHE'] ?? null;
+        // Isolate from phpunit.xml's APP_CONFIG_CACHE override so Application resolves $this->root/bootstrap/cache/config.php.
+        putenv('APP_CONFIG_CACHE');
+        unset($_ENV['APP_CONFIG_CACHE'], $_SERVER['APP_CONFIG_CACHE']);
         $this->root = sys_get_temp_dir() . '/lotus-config-' . bin2hex(random_bytes(8));
         mkdir($this->root . '/bootstrap/cache', 0700, true);
         mkdir($this->root . '/config', 0700, true);
@@ -34,6 +43,21 @@ class DeploymentConfigTest extends TestCase
         Facade::clearResolvedInstances();
         Facade::setFacadeApplication(null);
         putenv($this->previous === false ? 'APP_DISABLE_CONFIG_CACHE' : 'APP_DISABLE_CONFIG_CACHE=' . $this->previous);
+        if ($this->previousConfigCacheGetenv === false) {
+            putenv('APP_CONFIG_CACHE');
+        } else {
+            putenv('APP_CONFIG_CACHE=' . $this->previousConfigCacheGetenv);
+        }
+        if ($this->previousConfigCacheEnv === null) {
+            unset($_ENV['APP_CONFIG_CACHE']);
+        } else {
+            $_ENV['APP_CONFIG_CACHE'] = $this->previousConfigCacheEnv;
+        }
+        if ($this->previousConfigCacheServer === null) {
+            unset($_SERVER['APP_CONFIG_CACHE']);
+        } else {
+            $_SERVER['APP_CONFIG_CACHE'] = $this->previousConfigCacheServer;
+        }
         (new Filesystem())->deleteDirectory($this->root);
         Application::setInstance(null);
         parent::tearDown();

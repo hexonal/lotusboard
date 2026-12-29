@@ -206,27 +206,11 @@ class ConfigController extends Controller
         }
         $exported = "<?php\n return " . var_export($config, true) . " ;";
         $configPath = base_path() . '/config/v2board.php';
-        $configDir = dirname($configPath);
-        $tmpPath = tempnam($configDir, 'v2board.php.');
-        if ($tmpPath === false) {
+        if (!self::writeConfigFile($configPath, $exported)) {
             abort(500, '修改失败');
-        }
-        if (file_put_contents($tmpPath, $exported, LOCK_EX) === false) {
-            @unlink($tmpPath);
-            abort(500, '修改失败');
-        }
-        @chmod($tmpPath, 0644);
-        if (!@rename($tmpPath, $configPath)) {
-            @unlink($tmpPath);
-            abort(500, '修改失败');
-        }
-        if (function_exists('opcache_reset')) {
-            if (opcache_reset() === false) {
-                abort(500, '缓存清除失败，请卸载或检查opcache配置状态');
-            }
         }
         \App\Utils\ConfigCache::refresh();
-        if(Cache::has('WEBMANPID')) {
+        if (Cache::has('WEBMANPID')) {
             $pid = Cache::get('WEBMANPID');
             Cache::forget('WEBMANPID');
             return response([
@@ -236,5 +220,54 @@ class ConfigController extends Controller
         return response([
             'data' => true
         ]);
+    }
+
+    protected static function isDirectoryWritable(string $dir): bool
+    {
+        return is_writable($dir);
+    }
+
+    /**
+     * Persist config file atomically when the parent directory is writable,
+     * falling back to locked in-place writes when the parent directory is read-only
+     * (e.g. blue-green `/www:ro` with single-file bind mount `/www/config/v2board.php`)
+     * or cross-mount rename fails (EXDEV/EBUSY).
+     */
+    public static function writeConfigFile(string $configPath, string $content): bool
+    {
+        $configDir = dirname($configPath);
+        $realConfigDir = realpath($configDir);
+        $written = false;
+
+        if ($realConfigDir !== false && static::isDirectoryWritable($realConfigDir)) {
+            $tmpPath = @tempnam($realConfigDir, 'v2board.php.');
+            if ($tmpPath !== false && realpath(dirname($tmpPath)) === $realConfigDir) {
+                if (@file_put_contents($tmpPath, $content, LOCK_EX) !== false) {
+                    @chmod($tmpPath, 0644);
+                    if (@rename($tmpPath, $configPath)) {
+                        $written = true;
+                    }
+                }
+                if (!$written) {
+                    @unlink($tmpPath);
+                }
+            } elseif ($tmpPath !== false) {
+                @unlink($tmpPath);
+            }
+        }
+
+        if (!$written) {
+            if (@file_put_contents($configPath, $content, LOCK_EX) === false) {
+                return false;
+            }
+        }
+
+        if (function_exists('opcache_invalidate')) {
+            @opcache_invalidate($configPath, true);
+        } elseif (function_exists('opcache_reset')) {
+            @opcache_reset();
+        }
+
+        return true;
     }
 }

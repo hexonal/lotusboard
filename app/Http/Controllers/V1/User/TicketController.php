@@ -93,7 +93,7 @@ class TicketController extends Controller
             ]);
 
             DB::commit();
-            $this->sendNotify($ticket, $request->input('message'),$request->user['id']);
+            $this->sendNotify($ticket, $request->input('message'), $request->user['id'], $request);
             return response([
                 'data' => true
             ]);
@@ -133,7 +133,7 @@ class TicketController extends Controller
 		) {
             abort(500, __('Ticket reply failed'));
         }
-        $this->sendNotify($ticket, $request->input('message'), $request->user['id']);
+        $this->sendNotify($ticket, $request->input('message'), $request->user['id'], $request);
         return response([
             'data' => true
         ]);
@@ -220,7 +220,63 @@ class TicketController extends Controller
         ]);
     }
 
-    private function sendNotify(Ticket $ticket, string $message, $userid = null)
+    /**
+     * Validate a client IP resolved by TrustProxies and return it only if it is
+     * a syntactically valid public (non-private, non-reserved) IP address safe for external geo lookup.
+     */
+    public static function resolvePublicClientIp(?string $ip): ?string
+    {
+        $candidate = trim((string)$ip);
+        if ($candidate === '') {
+            return null;
+        }
+        $validated = filter_var(
+            $candidate,
+            FILTER_VALIDATE_IP,
+            FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+        );
+        return $validated !== false ? (string)$validated : null;
+    }
+
+    /**
+     * Query external GeoIP with a strict 2-second timeout and fail-safe fallback
+     * so forged headers or upstream latency can never cause SSRF or FPM worker stalls.
+     */
+    public static function lookupGeoLocation(?string $ip): string
+    {
+        $publicIp = self::resolvePublicClientIp($ip);
+        if ($publicIp === null) {
+            return '无法确定用户地址';
+        }
+        $apiUrl = 'http://ip-api.com/json/' . rawurlencode($publicIp) . '?fields=520191&lang=zh-CN';
+        $context = stream_context_create([
+            'http' => [
+                'method' => 'GET',
+                'timeout' => 2,
+                'ignore_errors' => true,
+            ],
+        ]);
+        try {
+            $response = @file_get_contents($apiUrl, false, $context);
+            if (!is_string($response) || $response === '') {
+                return '无法确定用户地址';
+            }
+            $userLocation = json_decode($response, true);
+            if (is_array($userLocation) && ($userLocation['status'] ?? null) === 'success') {
+                $city = (string)($userLocation['city'] ?? '');
+                $country = (string)($userLocation['country'] ?? '');
+                $joined = trim($city . ($city !== '' && $country !== '' ? ', ' : '') . $country);
+                if ($joined !== '') {
+                    return $joined;
+                }
+            }
+        } catch (\Throwable $e) {
+            return '无法确定用户地址';
+        }
+        return '无法确定用户地址';
+    }
+
+    private function sendNotify(Ticket $ticket, string $message, $userid = null, ?Request $request = null)
 	{
 		$telegramService = new TelegramService();
 		if (!empty($userid)) {
@@ -232,22 +288,9 @@ class TicketController extends Controller
 				$u = $this->getFlowData($user->u); // 上传
 				$d = $this->getFlowData($user->d); // 下载
 				$expired_at = date("Y-m-d H:i:s", $user->expired_at); // 到期时间
-				if (isset($_SERVER['HTTP_X_REAL_IP'])) {
-				$ip_address = $_SERVER['HTTP_X_REAL_IP'];
-				} elseif (isset($_SERVER['HTTP_X_FORWARDED_FOR'])) {
-					$ip_address = explode(',', $_SERVER['HTTP_X_FORWARDED_FOR'])[0];
-				} else {
-					$ip_address = $_SERVER['REMOTE_ADDR'];
-				}
-
-				$api_url = "http://ip-api.com/json/{$ip_address}?fields=520191&lang=zh-CN";
-				$response = file_get_contents($api_url);
-				$user_location = json_decode($response, true);
-				if ($user_location && $user_location['status'] === 'success') {
-					$location =  $user_location['city'] . ", " . $user_location['country'];
-				} else {
-					$location =  "无法确定用户地址";
-				}
+				$rawIp = $request ? (string)$request->ip() : (function_exists('request') ? (string)request()->ip() : '');
+				$ip_address = filter_var(trim($rawIp), FILTER_VALIDATE_IP) !== false ? trim($rawIp) : 'unknown';
+				$location = self::lookupGeoLocation($ip_address);
 
 				$plan = Plan::where('id', $user->plan_id)->first();
 				$planName = $plan ? $plan->name : '未找到套餐信息'; // Check if plan data is available

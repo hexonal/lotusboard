@@ -47,10 +47,7 @@ class Shadowrocket
      */
     public static function sanitizeIniName(string $name, string $fallback = 'Node'): string
     {
-        $clean = str_replace(["\r", "\n"], ' ', $name);
-        $clean = str_replace([',', '='], '-', $clean);
-        $clean = trim(preg_replace('/\s+/', ' ', $clean) ?? $clean);
-        return $clean !== '' ? $clean : $fallback;
+        return ServerNormalizer::sanitizeIniName($name, $fallback);
     }
 
     /**
@@ -514,8 +511,9 @@ class Shadowrocket
     }
 
     /**
-     * Shadowrocket `?list=1` Hysteria2 URI: adds client-perspective `upmbps`/`downmbps`,
-     * `hop-interval` (when port hopping is configured), and `fast-open=1` strictly inside Shadowrocket.
+     * Shadowrocket `?list=1` Hysteria2 URI: preserves client-perspective `upmbps`/`downmbps`
+     * from Helper::buildHysteria2Uri(), translates `hop_interval` -> Shadowrocket `hop-interval`,
+     * and adds `fast-open=1` strictly inside Shadowrocket without duplicating query parameters.
      */
     public static function buildHysteria2Uri($password, $server): string
     {
@@ -524,20 +522,34 @@ class Shadowrocket
         if ($baseUri === '') {
             return '';
         }
-        $extra = [];
+        $trimmed = rtrim($baseUri, "\r\n");
+        $hashPos = strpos($trimmed, '#');
+        $withoutFrag = $hashPos === false ? $trimmed : substr($trimmed, 0, $hashPos);
+        $fragment = $hashPos === false ? '' : substr($trimmed, $hashPos);
+        $qPos = strpos($withoutFrag, '?');
+        $prefix = $qPos === false ? $withoutFrag : substr($withoutFrag, 0, $qPos);
+        $queryStr = $qPos === false ? '' : substr($withoutFrag, $qPos + 1);
+
+        $params = [];
+        if ($queryStr !== '') {
+            parse_str($queryStr, $params);
+        }
+        unset($params['hop_interval']);
+
         if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
-            $extra['upmbps'] = (int)$server['down_mbps'];
+            $params['upmbps'] = (int)$server['down_mbps'];
         }
         if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
-            $extra['downmbps'] = (int)$server['up_mbps'];
+            $params['downmbps'] = (int)$server['up_mbps'];
         }
         if (ServerNormalizer::portHoppingRange($server) !== null) {
-            $extra['hop-interval'] = ServerNormalizer::hopIntervalSeconds($server, 30);
+            $params['hop-interval'] = ServerNormalizer::hopIntervalSeconds($server, 30);
         }
         if (ServerNormalizer::fastOpen($server) !== false) {
-            $extra['fast-open'] = 1;
+            $params['fast-open'] = 1;
         }
-        return self::appendUriParams($baseUri, $extra);
+        $query = http_build_query($params, '', '&', PHP_QUERY_RFC3986);
+        return "{$prefix}?{$query}{$fragment}\r\n";
     }
 
     /** 节点列表模式专用: 拼 vmess:// 分享链接 */

@@ -26,6 +26,7 @@ class Singbox
         $proxies = $this->buildProxies();
         $outbounds = $this->addProxies($proxies);
         $this->config['outbounds'] = $outbounds;
+        $this->applyRulesetMirror();
         $this->applyVersionCompatibility();
 
         return ServerNormalizer::makeResponse(
@@ -69,6 +70,32 @@ class Singbox
         $jsonData = file_exists($customConfig) ? file_get_contents($customConfig) : file_get_contents($defaultConfig);
 
         return json_decode($jsonData, true);
+    }
+
+    /**
+     * When `v2board.singbox_ruleset_base_url` is configured (e.g. a dedicated R2 mirror
+     * hosting compiled `.srs` rule-sets), rewrite remote `.srs` URLs to that mirror base.
+     */
+    protected function applyRulesetMirror(): void
+    {
+        if (!function_exists('config')) {
+            return;
+        }
+        $baseUrl = rtrim(trim((string)config('v2board.singbox_ruleset_base_url', '')), '/');
+        if ($baseUrl === '' || !isset($this->config['route']['rule_set']) || !is_array($this->config['route']['rule_set'])) {
+            return;
+        }
+        foreach ($this->config['route']['rule_set'] as &$ruleSet) {
+            if (!is_array($ruleSet) || ($ruleSet['type'] ?? '') !== 'remote' || empty($ruleSet['url'])) {
+                continue;
+            }
+            $path = parse_url((string)$ruleSet['url'], PHP_URL_PATH);
+            $filename = is_string($path) ? basename($path) : '';
+            if ($filename !== '' && substr($filename, -4) === '.srs') {
+                $ruleSet['url'] = $baseUrl . '/' . $filename;
+            }
+        }
+        unset($ruleSet);
     }
 
     protected function applyVersionCompatibility(): void

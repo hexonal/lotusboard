@@ -43,14 +43,20 @@ class CommController extends Controller
                 abort(500, __('Invalid code is incorrect'));
             }
         }
-        $email = $request->input('email');
-        $cacheKeyEmail = strtolower(trim((string)$email));
+        $email = strtolower(trim((string)$request->input('email', '')));
+        $cacheKeyEmail = $email;
         $isforget = $request->input('isforget');
-        $email_exists = User::where('email', $email)->exists();
-        //检查是否在白名单内
+        $isForgetFlow = isset($isforget) && (int)$isforget === 1;
+
+        // Block registration email-verify requests when registration is closed; allow password-reset flow.
+        if (!$isForgetFlow && (int)config('v2board.stop_register', 0)) {
+            abort(500, __('Registration has closed'));
+        }
+
+        // 检查是否在白名单内
         if ((int)config('v2board.email_whitelist_enable', 0)) {
             if (!Helper::emailSuffixVerify(
-                $request->input('email'),
+                $email,
                 config('v2board.email_whitelist_suffix', Dict::EMAIL_WHITELIST_SUFFIX_DEFAULT))
             ) {
                 abort(500, __('Email suffix is not in the Whitelist'));
@@ -58,23 +64,26 @@ class CommController extends Controller
         }
         // 检查是否是gmail别名邮箱
         if ((int)config('v2board.email_gmail_limit_enable', 0)) {
-            $prefix = explode('@', $request->input('email'))[0];
+            $prefix = explode('@', $email)[0];
             if (strpos($prefix, '.') !== false || strpos($prefix, '+') !== false) {
                 abort(500, __('Gmail alias is not supported'));
-            }
-        }
-        if (isset($isforget)) {
-            if ($isforget == 0 && $email_exists) {
-                abort(500, __('This email is registered'));
-            } 
-            if ($isforget == 1 && !$email_exists) {
-                abort(500, __('This email is not registered in the system'));
             }
         }
         if (Cache::get(CacheKey::get('LAST_SEND_EMAIL_VERIFY_TIMESTAMP', $cacheKeyEmail))) {
             abort(500, __('Email verification code has been sent, please request again later'));
         }
-        $code = (string)rand(100000, 999999);
+
+        $emailExists = User::where('email', $email)->exists();
+        // Prevent account enumeration: return identical success response without dispatching mail
+        // when the target email does not match the requested flow's registration state.
+        if ((!$isForgetFlow && $emailExists) || ($isForgetFlow && !$emailExists)) {
+            Cache::put(CacheKey::get('LAST_SEND_EMAIL_VERIFY_TIMESTAMP', $cacheKeyEmail), time(), 60);
+            return response([
+                'data' => true
+            ]);
+        }
+
+        $code = (string)random_int(100000, 999999);
         $subject = config('v2board.app_name', 'V2Board') . __('Email verification code');
 
         SendEmailJob::dispatch([

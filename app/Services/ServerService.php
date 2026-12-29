@@ -760,16 +760,27 @@ class ServerService
     public function getRoutes(array $routeIds)
     {
         $routeIds = array_map('intval', $routeIds);
-        $order = implode(',', $routeIds);
-        $routes = ServerRoute::select(['id', 'match', 'action', 'action_value'])
-            ->whereIn('id', $routeIds)
-            ->orderByRaw("FIELD(id, $order)")
-            ->get();
-        foreach ($routes as $k => $route) {
-            $array = json_decode($route->match, true);
-            if (is_array($array)) $routes[$k]['match'] = $array;
+        if (empty($routeIds)) {
+            return collect([]);
         }
-        return $routes;
+        $ttl = (int)config('v2board.server_node_cache_ttl', 300);
+        $loadRoutes = static function () use ($routeIds) {
+            $order = implode(',', $routeIds);
+            $routes = ServerRoute::select(['id', 'match', 'action', 'action_value'])
+                ->whereIn('id', $routeIds)
+                ->orderByRaw("FIELD(id, $order)")
+                ->get();
+            foreach ($routes as $k => $route) {
+                $array = json_decode($route->match, true);
+                if (is_array($array)) $routes[$k]['match'] = $array;
+            }
+            return $routes;
+        };
+        if ($ttl <= 0) {
+            return $loadRoutes();
+        }
+        $cacheKey = 'SERVER_ROUTES_V' . self::getCacheVersion() . '_' . implode('_', $routeIds);
+        return Cache::remember($cacheKey, $ttl, $loadRoutes);
     }
 
     public function getServer($serverId, $serverType)
@@ -788,7 +799,9 @@ class ServerService
             return false;
         }
         $modelClass = $modelMap[$serverType];
-        $ttl = (int)config('v2board.server_node_cache_ttl', 20);
+        // All Server* models use InvalidatesServerCache to bump SERVER_CONFIG_VERSION on save/delete,
+        // so a 300s default TTL safely avoids remote MySQL round-trips without stale node configs.
+        $ttl = (int)config('v2board.server_node_cache_ttl', 300);
         if ($ttl <= 0) {
             return $modelClass::find($serverId);
         }

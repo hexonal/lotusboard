@@ -121,7 +121,7 @@ class Surfboard
             }
             if ($line !== '') {
                 $proxies .= $line;
-                $proxyGroup .= $item['name'] . ', ';
+                $proxyGroup .= ServerNormalizer::sanitizeIniName((string)($item['name'] ?? 'Node')) . ', ';
             }
         }
 
@@ -163,9 +163,10 @@ class Surfboard
     {
         $server = ServerNormalizer::normalize($server);
         $password = ServerNormalizer::ss2022Password((string)$password, $server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=ss",
+            "{$name}=ss",
             "{$server['host']}",
             "{$server['port']}",
             "encrypt-method={$server['cipher']}",
@@ -192,9 +193,10 @@ class Surfboard
         $server = ServerNormalizer::normalize($server);
         $ns = ServerNormalizer::networkSettings($server);
         $network = $server['network'] ?? 'tcp';
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=vmess",
+            "{$name}=vmess",
             "{$server['host']}",
             "{$server['port']}",
             "username={$uuid}",
@@ -234,9 +236,10 @@ class Surfboard
         $network = $server['network'] ?? 'tcp';
         $tlsMode = ServerNormalizer::tlsMode($server);
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=vless",
+            "{$name}=vless",
             "{$server['host']}",
             "{$server['port']}",
             "username={$uuid}",
@@ -309,9 +312,10 @@ class Surfboard
         $server = ServerNormalizer::normalize($server);
         $ns = ServerNormalizer::networkSettings($server);
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=trojan",
+            "{$name}=trojan",
             "{$server['host']}",
             "{$server['port']}",
             "password={$password}",
@@ -341,9 +345,10 @@ class Surfboard
         $server = ServerNormalizer::normalize($server);
         $firstPort = ServerNormalizer::firstPort($server);
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=hysteria2",
+            "{$name}=hysteria2",
             "{$server['host']}",
             "{$firstPort}",
             "password={$password}",
@@ -360,6 +365,7 @@ class Surfboard
         $hopping = ServerNormalizer::portHoppingRange($server);
         if ($hopping !== null) {
             $config[] = 'port-hopping=' . ServerNormalizer::surgePortHopping($hopping);
+            $config[] = 'port-hopping-interval=' . ServerNormalizer::hopIntervalSeconds($server, 30);
         }
         if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
             $config[] = "obfs={$server['obfs']}";
@@ -375,9 +381,10 @@ class Surfboard
         $firstPort = ServerNormalizer::firstPort($server);
         $sni = ServerNormalizer::serverName($server);
         $alpn = ServerNormalizer::alpn($server, ['h3']);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=tuic-v5",
+            "{$name}=tuic-v5",
             "{$server['host']}",
             "{$firstPort}",
             "uuid={$uuid}",
@@ -396,9 +403,10 @@ class Surfboard
     {
         $server = ServerNormalizer::normalize($server);
         $sni = ServerNormalizer::serverName($server);
+        $name = ServerNormalizer::sanitizeIniName((string)($server['name'] ?? 'Node'));
 
         $config = [
-            "{$server['name']}=anytls",
+            "{$name}=anytls",
             "{$server['host']}",
             "{$server['port']}",
             "password={$password}",

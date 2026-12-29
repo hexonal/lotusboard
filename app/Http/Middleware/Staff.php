@@ -16,7 +16,8 @@ class Staff
      */
     public function handle($request, Closure $next)
     {
-        $authorization = $request->input('auth_data') ?? $request->header('authorization');
+        // Reject query-string `?auth_data=` to prevent JWT leakage into access logs.
+        $authorization = $request->header('authorization');
         if (!$authorization) abort(403, '未登录或登陆已过期');
 
         $user = AuthService::decryptAuthData($authorization);

@@ -794,11 +794,17 @@ class ProtocolSubscriptionTest extends TestCase
         ];
         $sharedHy2Uri = Helper::buildHysteria2Uri($uuid, $hy2Server);
         $this->assertStringNotContainsString('fast-open=', $sharedHy2Uri);
+        $this->assertStringContainsString('upmbps=50', $sharedHy2Uri);
+        $this->assertStringContainsString('downmbps=100', $sharedHy2Uri);
+        $this->assertStringContainsString('hop_interval=15', $sharedHy2Uri);
 
         $srHy2Uri = Shadowrocket::buildHysteria2Uri($uuid, $hy2Server);
         $this->assertStringContainsString('upmbps=50', $srHy2Uri);
         $this->assertStringContainsString('downmbps=100', $srHy2Uri);
         $this->assertStringContainsString('hop-interval=15', $srHy2Uri);
+        $this->assertStringNotContainsString('hop_interval=', $srHy2Uri);
+        $this->assertSame(1, substr_count($srHy2Uri, 'upmbps='));
+        $this->assertSame(1, substr_count($srHy2Uri, 'downmbps='));
         $this->assertStringContainsString('fast-open=1', $srHy2Uri);
         $this->assertStringContainsString('mport=30000-35000', $srHy2Uri);
         $this->assertStringEndsWith("#jp-hy2\r\n", $srHy2Uri);
@@ -990,5 +996,92 @@ class ProtocolSubscriptionTest extends TestCase
 
         // No RULE-SET line may carry an invalid 4th `,no-resolve` argument
         $this->assertSame(0, preg_match('/^RULE-SET,[^,\r\n]+,[^,\r\n]+,no-resolve/mi', $srRaw));
+
+        // default.surge.conf: hardened loopback listeners & no weak surgepasswd controller
+        $surgeRaw = file_get_contents($rulesDir . '/default.surge.conf');
+        $this->assertStringContainsString('allow-wifi-access = false', $surgeRaw);
+        $this->assertStringContainsString('http-listen = 127.0.0.1:6152', $surgeRaw);
+        $this->assertStringContainsString('socks5-listen = 127.0.0.1:6153', $surgeRaw);
+        $this->assertStringNotContainsString('surgepasswd', $surgeRaw);
+        $this->assertStringNotContainsString('0.0.0.0:6152', $surgeRaw);
+        $this->assertStringNotContainsString('0.0.0.0:6153', $surgeRaw);
+        $this->assertStringNotContainsString('0.0.0.0:6170', $surgeRaw);
+
+        // default.sing-box.json & default.sing-box.old.json: no passwordless clash_api, ULA IPv6, direct mirror rulesets
+        foreach (['default.sing-box.json', 'default.sing-box.old.json'] as $sbFile) {
+            $sbCfg = json_decode(file_get_contents($rulesDir . '/' . $sbFile), true);
+            $this->assertIsArray($sbCfg, "Valid JSON: {$sbFile}");
+            $this->assertArrayNotHasKey('external_controller', $sbCfg['experimental']['clash_api'] ?? []);
+            $this->assertArrayNotHasKey('secret', $sbCfg['experimental']['clash_api'] ?? []);
+            $this->assertContains('fdfe:dcba:9876::1/126', $sbCfg['inbounds'][0]['address']);
+            $this->assertNotContains('2001:0470:f9da:fdfa::1/64', $sbCfg['inbounds'][0]['address']);
+            foreach ($sbCfg['route']['rule_set'] as $rs) {
+                $this->assertStringNotContainsString('raw.githubusercontent.com', $rs['url']);
+                $this->assertStringStartsWith('https://cdn.jsdelivr.net/', $rs['url']);
+                $this->assertNotSame('节点选择', $rs['download_detour']);
+            }
+        }
+    }
+
+    public function testLoonSurfboardSingboxOldHysteria2AndSingboxMirror(): void
+    {
+        $uuid = $this->sampleUser()['uuid'];
+        $hy2 = [
+            'type' => 'v2node', 'protocol' => 'hysteria2', 'name' => 'jp,hy2=1',
+            'host' => 'jp.example.com', 'port' => '30000-35000', 'mport' => '30000-35000',
+            'obfs' => 'salamander', 'obfs_password' => 'p@ss,word=1',
+            'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
+            'network_settings' => ['hop_interval' => '15-30'],
+        ];
+
+        // Loon: sanitized name, quoted salamander-password, download-bandwidth=100 AND upload-bandwidth=50
+        $loonLine = Loon::buildHysteria($uuid, $hy2);
+        $this->assertStringStartsWith('jp-hy2-1=Hysteria2,', $loonLine);
+        $this->assertStringContainsString('salamander-password="p@ss,word=1"', $loonLine);
+        $this->assertStringContainsString('download-bandwidth=100', $loonLine);
+        $this->assertStringContainsString('upload-bandwidth=50', $loonLine);
+        $this->assertStringContainsString('hop-interval=15', $loonLine);
+
+        // Surfboard: sanitized name, port-hopping + port-hopping-interval=15
+        $surfLine = Surfboard::buildHysteria($uuid, $hy2);
+        $this->assertStringStartsWith('jp-hy2-1=hysteria2,', $surfLine);
+        $this->assertStringContainsString('port-hopping=30000-35000', $surfLine);
+        $this->assertStringContainsString('port-hopping-interval=15', $surfLine);
+
+        // SingboxOld: Hy2 server_ports + hop_interval + up_mbps/down_mbps
+        $sbOld = new SingboxOld($this->sampleUser(), [$hy2]);
+        $buildOld = new \ReflectionMethod($sbOld, 'buildProxies');
+        $oldProxies = $buildOld->invoke($sbOld);
+        $this->assertCount(1, $oldProxies);
+        $this->assertSame(['30000:35000'], $oldProxies[0]['server_ports']);
+        $this->assertSame('15s', $oldProxies[0]['hop_interval']);
+        $this->assertSame(50, $oldProxies[0]['up_mbps']);
+        $this->assertSame(100, $oldProxies[0]['down_mbps']);
+        $this->assertArrayNotHasKey('server_port', $oldProxies[0]);
+
+        // Singbox::applyRulesetMirror rewrites .srs URLs when v2board.singbox_ruleset_base_url is configured
+        $app = new \Illuminate\Foundation\Application(dirname(__DIR__, 2));
+        $app->instance('config', new \Illuminate\Config\Repository([
+            'v2board' => ['singbox_ruleset_base_url' => 'https://rules.996icu.wiki/sing-box/'],
+        ]));
+        \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+        \Illuminate\Support\Facades\Facade::setFacadeApplication($app);
+        \Illuminate\Foundation\Application::setInstance($app);
+        try {
+            $sb = new Singbox($this->sampleUser(), [$hy2], ['version' => '1.12.0']);
+            $loadCfg = new \ReflectionMethod($sb, 'loadConfig');
+            $cfgProp = new \ReflectionProperty($sb, 'config');
+            $cfgProp->setValue($sb, $loadCfg->invoke($sb));
+            (new \ReflectionMethod($sb, 'applyRulesetMirror'))->invoke($sb);
+            $mirrored = $cfgProp->getValue($sb);
+            foreach ($mirrored['route']['rule_set'] as $rs) {
+                $this->assertStringStartsWith('https://rules.996icu.wiki/sing-box/', $rs['url']);
+                $this->assertStringEndsWith('.srs', $rs['url']);
+            }
+        } finally {
+            \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+            \Illuminate\Support\Facades\Facade::setFacadeApplication(null);
+            \Illuminate\Foundation\Application::setInstance(null);
+        }
     }
 }

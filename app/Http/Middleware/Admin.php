@@ -16,7 +16,9 @@ class Admin
      */
     public function handle($request, Closure $next)
     {
-        $authorization = $request->input('auth_data') ?? $request->header('authorization');
+        // Reject query-string `?auth_data=` to prevent JWT leakage into reverse-proxy/app access logs;
+        // all bundled admin/user/staff SPA frontends send the JWT exclusively via the Authorization header.
+        $authorization = $request->header('authorization');
         if (!$authorization) abort(403, '未登录或登陆已过期');
 
         $user = AuthService::decryptAuthData($authorization);

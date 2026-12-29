@@ -137,9 +137,11 @@ class UserController extends Controller
         if (User::where('email', $params['email'])->first() && $user->email !== $params['email']) {
             abort(500, '邮箱已被使用');
         }
-        if (isset($params['password'])) {
+        $passwordChanged = isset($params['password']) && $params['password'] !== '';
+        if ($passwordChanged) {
             $params['password'] = password_hash($params['password'], PASSWORD_DEFAULT);
             $params['password_algo'] = NULL;
+            $params['password_salt'] = NULL;
         } else {
             unset($params['password']);
         }
@@ -161,15 +163,26 @@ class UserController extends Controller
             $params['invite_user_id'] = null;
         }
 
-        if (isset($params['banned']) && (int)$params['banned'] === 1) {
-            $authService = new AuthService($user);
-            $authService->removeAllSession();
-        }
+        $roleDowngraded = (isset($params['is_admin']) && (int)$user->is_admin === 1 && (int)$params['is_admin'] === 0)
+            || (isset($params['is_staff']) && (int)$user->is_staff === 1 && (int)$params['is_staff'] === 0);
+        $shouldRevokeSessions = $passwordChanged
+            || $roleDowngraded
+            || (isset($params['banned']) && (int)$params['banned'] === 1);
+        $deviceLimitChanged = array_key_exists('device_limit', $params)
+            && (int)$params['device_limit'] !== (int)$user->device_limit;
 
         try {
             $user->update($params);
         } catch (\Exception $e) {
             abort(500, '保存失败');
+        }
+        // Revoke AFTER persisting DB update so concurrent requests cannot re-cache stale privileges.
+        if ($shouldRevokeSessions) {
+            $authService = new AuthService($user);
+            $authService->removeAllSession();
+        }
+        if ($deviceLimitChanged) {
+            Cache::forget('DEVICE_LIMITED_USER_IDS_V1');
         }
         return response([
             'data' => true

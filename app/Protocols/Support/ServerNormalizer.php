@@ -784,6 +784,18 @@ class ServerNormalizer
     }
 
     /**
+     * Sanitize proxy/group display names so `,`, `=`, and line breaks cannot break
+     * Surge/Loon/Surfboard/Shadowrocket INI `[Proxy]` / `[Proxy Group]` syntax.
+     */
+    public static function sanitizeIniName(string $name, string $fallback = 'Node'): string
+    {
+        $clean = str_replace(["\r", "\n"], ' ', $name);
+        $clean = str_replace([',', '='], '-', $clean);
+        $clean = trim(preg_replace('/\s+/', ' ', $clean) ?? $clean);
+        return $clean !== '' ? $clean : $fallback;
+    }
+
+    /**
      * Build standard subscription HTTP response without raw PHP header() side effects.
      *
      * @param array|\ArrayAccess $user
