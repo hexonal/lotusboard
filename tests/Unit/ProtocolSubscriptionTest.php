@@ -845,6 +845,7 @@ class ProtocolSubscriptionTest extends TestCase
                     ['name' => '🔯 故障转移', 'type' => 'fallback', 'proxies' => [], 'url' => 'https://www.gstatic.com/generate_204', 'interval' => 300],
                     ['name' => '🚀 节点选择', 'type' => 'select', 'proxies' => ['🚀 手动切换', '♻️ 自动选择', '🔯 故障转移']],
                     ['name' => '🚀 手动切换', 'type' => 'select', 'proxies' => []],
+                    ['name' => '🇺🇸 美国节点', 'type' => 'select', 'proxies' => ['/(?i)us-cn2/', '/(?i)(^|[^a-z])us([^a-z]|$)|美国/', '🚀 节点选择']],
                     ['name' => '🇨🇳 国内', 'type' => 'select', 'proxies' => ['DIRECT', 'REJECT']],
                     ['name' => '🛑 广告拦截', 'type' => 'select', 'proxies' => ['REJECT', 'DIRECT']],
                 ],
@@ -879,6 +880,7 @@ class ProtocolSubscriptionTest extends TestCase
             $clashGroups = array_column($clashCfg['proxy-groups'], null, 'name');
             $this->assertSame(['REJECT', 'DIRECT'], $clashGroups['🛑 广告拦截']['proxies']);
             $this->assertSame(['DIRECT', 'REJECT'], $clashGroups['🇨🇳 国内']['proxies']);
+            $this->assertSame(['us-cn2', 'us-isp', '🚀 节点选择'], $clashGroups['🇺🇸 美国节点']['proxies']);
             $this->assertContains('jp-hy2', $clashGroups['🚀 手动切换']['proxies']);
 
             // 2) flag=clash with 0 servers must cascade-prune empty groups & rewrite MATCH without dangling refs
@@ -893,11 +895,13 @@ class ProtocolSubscriptionTest extends TestCase
             $metaGroups = array_column($metaCfg['proxy-groups'], null, 'name');
             $this->assertSame(['REJECT', 'DIRECT'], $metaGroups['🛑 广告拦截']['proxies']);
             $this->assertSame(['DIRECT', 'REJECT'], $metaGroups['🇨🇳 国内']['proxies']);
+            $this->assertSame(['us-cn2', 'us-isp', '🚀 节点选择'], $metaGroups['🇺🇸 美国节点']['proxies']);
 
             $stashCfg = \Symfony\Component\Yaml\Yaml::parse((new Stash($user, $prodServers))->handle()->getContent());
             $stashGroups = array_column($stashCfg['proxy-groups'], null, 'name');
             $this->assertSame(['REJECT', 'DIRECT'], $stashGroups['🛑 广告拦截']['proxies']);
             $this->assertSame(['DIRECT', 'REJECT'], $stashGroups['🇨🇳 国内']['proxies']);
+            $this->assertSame(['us-cn2', 'us-isp', '🚀 节点选择'], $stashGroups['🇺🇸 美国节点']['proxies']);
             $stashProxies = array_column($stashCfg['proxies'], null, 'name');
             $this->assertSame($user['uuid'], $stashProxies['jp-hy2']['auth']);
             $this->assertArrayNotHasKey('password', $stashProxies['jp-hy2']);
@@ -928,6 +932,22 @@ class ProtocolSubscriptionTest extends TestCase
             $this->assertStringNotContainsString('♻️ 自动选择 = url-test', $srEmptyConf);
             $this->assertStringContainsString('🚀 节点选择 = select, DIRECT', $srEmptyConf);
             $this->assertStringContainsString('Panel- Test-1 = select, 🚀 节点选择', $srEmptyConf);
+
+            // 4b) Shadowrocket custom.shadowrocket.conf regex proxy-group filtering (us-cn2 prioritized before us-isp)
+            $srRegexTpl = file_get_contents($tmpRoot . '/resources/rules/default.shadowrocket.conf');
+            $srRegexTpl = str_replace(
+                "🚀 节点选择 = select, ♻️ 自动选择, \$proxy_group",
+                "🚀 节点选择 = select, ♻️ 自动选择, \$proxy_group\n🇺🇸 美国节点 = select, /(?i)us-cn2/, /(?i)(^|[^a-z])us([^a-z]|$)|美国/, 🚀 节点选择",
+                $srRegexTpl
+            );
+            file_put_contents($tmpRoot . '/resources/rules/custom.shadowrocket.conf', $srRegexTpl);
+            $srRegexConf = (new Shadowrocket($user, $prodServers))->handle()->getContent();
+            $this->assertStringContainsString('🇺🇸 美国节点 = select, us-cn2, us-isp, 🚀 节点选择', $srRegexConf);
+            $this->assertStringNotContainsString('/(?i)us-cn2/', $srRegexConf);
+            $srRegexEmptyConf = (new Shadowrocket($user, []))->handle()->getContent();
+            $this->assertStringContainsString('🇺🇸 美国节点 = select, 🚀 节点选择', $srRegexEmptyConf);
+            $this->assertStringNotContainsString('/(?i)us-cn2/', $srRegexEmptyConf);
+            unlink($tmpRoot . '/resources/rules/custom.shadowrocket.conf');
 
             // 5) Shadowrocket ?list=1 node list mode
             $app->instance('request', \Illuminate\Http\Request::create('/api/v1/client/subscribe?list=1'));

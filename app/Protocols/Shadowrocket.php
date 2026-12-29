@@ -129,12 +129,7 @@ class Shadowrocket
         }
 
         $config = str_replace('$proxies', rtrim($proxies), $config);
-
-        if ($proxyGroupStr === '') {
-            $config = self::pruneEmptyProxyGroupsInConf($config);
-        } else {
-            $config = str_replace('$proxy_group', $proxyGroupStr, $config);
-        }
+        $config = self::populateProxyGroupsInConf($config, $proxyNames);
 
         return ServerNormalizer::makeResponse($config, 'text/plain; charset=utf-8', $user, $appName, [
             'Content-Disposition' => "attachment;filename*=UTF-8''" . rawurlencode($appName) . '.conf',
@@ -142,16 +137,24 @@ class Shadowrocket
     }
 
     /**
-     * When a user has zero available nodes, remove url-test/fallback/load-balance groups
-     * that would otherwise point to DIRECT, cascade-remove references from parent select
-     * groups, and fall back empty select groups to DIRECT.
+     * Expand `$proxy_group` and `/regex/` member filters inside `[Proxy Group]` lines
+     * (mirroring `ServerNormalizer::populateAndPruneClashGroups()`), deduplicate members
+     * in insertion order, cascade-prune empty `url-test`/`fallback`/`load-balance` groups,
+     * and fall back empty `select` groups to `DIRECT`.
+     *
+     * @param string[] $proxyNames
      */
-    private static function pruneEmptyProxyGroupsInConf(string $config): string
+    private static function populateProxyGroupsInConf(string $config, array $proxyNames): string
     {
         $lines = preg_split("/\r\n|\n|\r/", $config);
         if (!is_array($lines)) {
-            return str_replace('$proxy_group', 'DIRECT', $config);
+            $fallback = !empty($proxyNames) ? implode(', ', $proxyNames) : 'DIRECT';
+            return str_replace('$proxy_group', $fallback, $config);
         }
+
+        $isRegex = static function (string $candidate): bool {
+            return strlen($candidate) >= 2 && $candidate[0] === '/' && @preg_match($candidate, '') !== false;
+        };
 
         $section = '';
         $groupLines = [];
@@ -173,7 +176,17 @@ class Shadowrocket
                 $members = [];
                 $options = [];
                 foreach ($tokens as $tok) {
-                    if (strpos($tok, '=') !== false) {
+                    if ($tok === '$proxy_group') {
+                        foreach ($proxyNames as $name) {
+                            $members[] = $name;
+                        }
+                    } elseif ($isRegex($tok)) {
+                        foreach ($proxyNames as $name) {
+                            if (@preg_match($tok, $name) === 1) {
+                                $members[] = $name;
+                            }
+                        }
+                    } elseif (strpos($tok, '=') !== false) {
                         $options[] = $tok;
                     } else {
                         $members[] = $tok;
@@ -182,7 +195,7 @@ class Shadowrocket
                 $groupLines[$idx] = [
                     'name' => $gName,
                     'type' => $type,
-                    'members' => $members,
+                    'members' => array_values(array_unique($members)),
                     'options' => $options,
                 ];
             }
@@ -195,7 +208,7 @@ class Shadowrocket
             foreach ($groupLines as $idx => &$g) {
                 $filtered = [];
                 foreach ($g['members'] as $m) {
-                    if ($m === '$proxy_group' || isset($removedGroups[$m])) {
+                    if (isset($removedGroups[$m])) {
                         continue;
                     }
                     $filtered[] = $m;
