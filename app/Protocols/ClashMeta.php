@@ -46,65 +46,15 @@ class ClashMeta
         $proxies = [];
 
         foreach ($servers as $rawItem) {
-            $item = ServerNormalizer::normalize($rawItem);
-            if (!self::isSupported($item)) {
-                continue;
-            }
-            $built = null;
-            switch ($item['type']) {
-                case 'shadowsocks':
-                    $built = self::buildShadowsocks($user['uuid'], $item);
-                    break;
-                case 'vmess':
-                    $built = self::buildVmess($user['uuid'], $item);
-                    break;
-                case 'vless':
-                    $built = self::buildVless($user['uuid'], $item);
-                    break;
-                case 'trojan':
-                    $built = self::buildTrojan($user['uuid'], $item);
-                    break;
-                case 'tuic':
-                    $built = self::buildTuic($user['uuid'], $item);
-                    break;
-                case 'anytls':
-                    $built = self::buildAnyTLS($user['uuid'], $item);
-                    break;
-                case 'hysteria':
-                    $built = self::buildHysteria($user['uuid'], $item);
-                    break;
-                case 'hysteria2':
-                    $built = self::buildHysteria2($user['uuid'], $item);
-                    break;
-            }
+            $built = self::buildProxy($user['uuid'], $rawItem);
             if ($built !== null) {
                 $proxy[] = $built;
-                $proxies[] = $item['name'];
+                $proxies[] = $built['name'];
             }
         }
 
         $config['proxies'] = array_merge(is_array($config['proxies'] ?? null) ? $config['proxies'] : [], $proxy);
-        foreach ($config['proxy-groups'] as $k => $v) {
-            if (!is_array($config['proxy-groups'][$k]['proxies'])) $config['proxy-groups'][$k]['proxies'] = [];
-            $isFilter = false;
-            foreach ($config['proxy-groups'][$k]['proxies'] as $src) {
-                foreach ($proxies as $dst) {
-                    if (!$this->isRegex($src)) continue;
-                    $isFilter = true;
-                    $config['proxy-groups'][$k]['proxies'] = array_values(array_diff($config['proxy-groups'][$k]['proxies'], [$src]));
-                    if ($this->isMatch($src, $dst)) {
-                        array_push($config['proxy-groups'][$k]['proxies'], $dst);
-                    }
-                }
-                if ($isFilter) continue;
-            }
-            if ($isFilter) continue;
-            $config['proxy-groups'][$k]['proxies'] = array_merge($config['proxy-groups'][$k]['proxies'], $proxies);
-        }
-        $config['proxy-groups'] = array_filter($config['proxy-groups'], function ($group) {
-            return !empty($group['proxies']);
-        });
-        $config['proxy-groups'] = array_values($config['proxy-groups']);
+        ServerNormalizer::populateAndPruneClashGroups($config, $proxies);
 
         $yaml = Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
         $yaml = str_replace('$app_name', $appName, $yaml);
@@ -113,6 +63,65 @@ class ClashMeta
             'Content-Disposition' => "attachment;filename*=UTF-8''" . rawurlencode($appName),
         ]);
     }
+
+    /**
+     * Shared Mihomo / ClashMeta proxy node builder used by ClashMeta, Clash, and AppController.
+     *
+     * @param string $uuid
+     * @param array<string,mixed> $rawItem
+     * @return array<string,mixed>|null
+     */
+    public static function buildProxy($uuid, array $rawItem): ?array
+    {
+        $item = ServerNormalizer::normalize($rawItem);
+        if (!self::isSupported($item)) {
+            return null;
+        }
+        switch ($item['type'] ?? '') {
+            case 'shadowsocks':
+                return self::buildShadowsocks($uuid, $item);
+            case 'vmess':
+                return self::buildVmess($uuid, $item);
+            case 'vless':
+                return self::buildVless($uuid, $item);
+            case 'trojan':
+                return self::buildTrojan($uuid, $item);
+            case 'tuic':
+                return self::buildTuic($uuid, $item);
+            case 'anytls':
+                return self::buildAnyTLS($uuid, $item);
+            case 'hysteria':
+                return self::buildHysteria($uuid, $item);
+            case 'hysteria2':
+                return self::buildHysteria2($uuid, $item);
+            default:
+                return null;
+        }
+    }
+
+    /**
+     * Valid Shadowsocks ciphers accepted by Mihomo (AEAD, SS-2022, and legacy stream ciphers).
+     */
+    private const SUPPORTED_SS_CIPHERS = [
+        'aes-128-gcm',
+        'aes-192-gcm',
+        'aes-256-gcm',
+        'chacha20-ietf-poly1305',
+        'xchacha20-ietf-poly1305',
+        '2022-blake3-aes-128-gcm',
+        '2022-blake3-aes-256-gcm',
+        '2022-blake3-chacha20-poly1305',
+        'aes-128-ctr',
+        'aes-192-ctr',
+        'aes-256-ctr',
+        'aes-128-cfb',
+        'aes-192-cfb',
+        'aes-256-cfb',
+        'chacha20-ietf',
+        'rc4-md5',
+        'none',
+        'plain',
+    ];
 
     public static function isSupported(array $server): bool
     {
@@ -128,6 +137,12 @@ class ClashMeta
         // Mihomo v1.19.x RealityOptions lacks mldsa65Verify (PQ REALITY cert signature)
         if (ServerNormalizer::isReality($server) && ServerNormalizer::hasMldsa65Verify($server)) {
             return false;
+        }
+        if (($server['type'] ?? '') === 'shadowsocks') {
+            $cipher = strtolower(trim((string)($server['cipher'] ?? '')));
+            if ($cipher === '' || !in_array($cipher, self::SUPPORTED_SS_CIPHERS, true)) {
+                return false;
+            }
         }
         return true;
     }
@@ -703,9 +718,21 @@ class ClashMeta
         if ($cwnd !== null) {
             $array['cwnd'] = $cwnd;
         }
-        $tfo = ServerNormalizer::tfo($server);
-        if ($tfo !== null) {
-            $array['fast-open'] = $tfo;
+        // Mihomo Hysteria2Option ignores `fast-open`, but supports `bbr-profile` and QUIC receive windows.
+        $quicParams = ServerNormalizer::quicParams($server);
+        if (!empty($quicParams['bbr_profile'])) {
+            $array['bbr-profile'] = $quicParams['bbr_profile'];
+        }
+        $quicWindowMap = [
+            'init_stream_receive_window' => 'initial-stream-receive-window',
+            'max_stream_receive_window' => 'max-stream-receive-window',
+            'init_conn_receive_window' => 'initial-connection-receive-window',
+            'max_conn_receive_window' => 'max-connection-receive-window',
+        ];
+        foreach ($quicWindowMap as $srcKey => $dstKey) {
+            if (!empty($quicParams[$srcKey])) {
+                $array[$dstKey] = (int)$quicParams[$srcKey];
+            }
         }
         if (!empty($server['obfs']) && !empty($server['obfs_password'])) {
             $array['obfs'] = $server['obfs'];

@@ -365,11 +365,11 @@ class ServerNormalizer
         }
 
         $aliases = [
-            'bbr_profile' => ['bbr_profile', 'bbrProfile'],
-            'init_stream_receive_window' => ['init_stream_receive_window', 'initStreamReceiveWindow'],
-            'max_stream_receive_window' => ['max_stream_receive_window', 'maxStreamReceiveWindow'],
-            'init_conn_receive_window' => ['init_conn_receive_window', 'initConnReceiveWindow', 'init_connection_receive_window'],
-            'max_conn_receive_window' => ['max_conn_receive_window', 'maxConnReceiveWindow', 'max_connection_receive_window'],
+            'bbr_profile' => ['bbr_profile', 'bbrProfile', 'bbr-profile'],
+            'init_stream_receive_window' => ['init_stream_receive_window', 'initStreamReceiveWindow', 'initial_stream_receive_window', 'initialStreamReceiveWindow', 'initial-stream-receive-window'],
+            'max_stream_receive_window' => ['max_stream_receive_window', 'maxStreamReceiveWindow', 'max-stream-receive-window'],
+            'init_conn_receive_window' => ['init_conn_receive_window', 'initConnReceiveWindow', 'init_connection_receive_window', 'initial_connection_receive_window', 'initialConnectionReceiveWindow', 'initial-connection-receive-window'],
+            'max_conn_receive_window' => ['max_conn_receive_window', 'maxConnReceiveWindow', 'max_connection_receive_window', 'maxConnectionReceiveWindow', 'max-connection-receive-window'],
             'max_incoming_streams' => ['max_incoming_streams', 'maxIncomingStreams'],
             'max_idle_timeout' => ['max_idle_timeout', 'maxIdleTimeout'],
             'keep_alive_period' => ['keep_alive_period', 'keepAlivePeriod'],
@@ -455,7 +455,14 @@ class ServerNormalizer
         return $qp['bbr_profile'] ?? null;
     }
 
-    public static function hopInterval(array $server, int $default = 30): int
+    /**
+     * Normalize Hysteria2 port-hopping interval.
+     * Supports positive integer seconds (e.g. 30, clamped >= 5) or Mihomo random range
+     * strings (e.g. "15-30"); invalid, non-positive, or inverted values fall back to $default.
+     *
+     * @return int|string
+     */
+    public static function hopInterval(array $server, int $default = 30)
     {
         $ns = self::networkSettings($server);
         $raw = $server['hop_interval']
@@ -463,10 +470,67 @@ class ServerNormalizer
             ?? $ns['hop_interval']
             ?? $ns['hopInterval']
             ?? null;
-        if ($raw === null || $raw === '' || !is_numeric($raw)) {
+        if ($raw === null || $raw === '') {
             return $default;
         }
-        return max(5, (int)$raw);
+        if (is_int($raw) || is_float($raw)) {
+            $val = (int)$raw;
+            return $val > 0 ? max(5, $val) : $default;
+        }
+        if (!is_string($raw)) {
+            return $default;
+        }
+        $trimmed = trim($raw);
+        if ($trimmed === '') {
+            return $default;
+        }
+        if (preg_match('/^\d+$/', $trimmed)) {
+            $val = (int)$trimmed;
+            return $val > 0 ? max(5, $val) : $default;
+        }
+        if (preg_match('/^(\d+)\s*-\s*(\d+)$/', $trimmed, $m)) {
+            $min = (int)$m[1];
+            $max = (int)$m[2];
+            if ($min <= 0 || $max <= 0 || $min > $max) {
+                return $default;
+            }
+            $min = max(5, $min);
+            $max = max(5, $max);
+            return $min === $max ? $min : "{$min}-{$max}";
+        }
+        return $default;
+    }
+
+    /**
+     * Resolve hop interval as a single positive integer in seconds for clients that
+     * do not accept Mihomo's "min-max" range syntax (Sing-box, Surge, Loon, Stash, Shadowrocket).
+     */
+    public static function hopIntervalSeconds(array $server, int $default = 30): int
+    {
+        $val = self::hopInterval($server, $default);
+        if (is_int($val)) {
+            return $val;
+        }
+        $parts = explode('-', (string)$val, 2);
+        $min = (int)$parts[0];
+        return $min > 0 ? max(5, $min) : $default;
+    }
+
+    /**
+     * Extract QUIC/Hysteria2 0-RTT stream fast-open flag, intentionally decoupled from TCP tfo.
+     */
+    public static function fastOpen(array $server): ?bool
+    {
+        $ns = self::networkSettings($server);
+        foreach (['fast_open', 'fastOpen', 'fast-open'] as $k) {
+            if (array_key_exists($k, $server) && $server[$k] !== null && $server[$k] !== '') {
+                return filter_var($server[$k], FILTER_VALIDATE_BOOLEAN);
+            }
+            if (array_key_exists($k, $ns) && $ns[$k] !== null && $ns[$k] !== '') {
+                return filter_var($ns[$k], FILTER_VALIDATE_BOOLEAN);
+            }
+        }
+        return null;
     }
 
     public static function cwnd(array $server): ?int
@@ -560,6 +624,163 @@ class ServerNormalizer
         }
         $fromUrl = parse_url($subsUrl, PHP_URL_HOST);
         return is_string($fromUrl) ? trim($fromUrl, '[]') : '';
+    }
+
+    /**
+     * Detect pure built-in reject/direct select groups (e.g. "🛑 广告拦截", "🇨🇳 国内")
+     * that must never have proxy nodes appended.
+     */
+    public static function isPureBuiltinPolicyGroup(array $group): bool
+    {
+        if (strtolower((string)($group['type'] ?? 'select')) !== 'select') {
+            return false;
+        }
+        $members = is_array($group['proxies'] ?? null) ? $group['proxies'] : [];
+        if (empty($members)) {
+            return false;
+        }
+        $builtins = ['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS', 'COMPATIBLE'];
+        $hasRejectOrPass = false;
+        foreach ($members as $member) {
+            if (!is_string($member)) {
+                return false;
+            }
+            $upper = strtoupper(trim($member));
+            if (!in_array($upper, $builtins, true)) {
+                return false;
+            }
+            if (in_array($upper, ['REJECT', 'REJECT-DROP', 'PASS'], true)) {
+                $hasRejectOrPass = true;
+            }
+        }
+        return $hasRejectOrPass;
+    }
+
+    /**
+     * Populate Clash/Mihomo/Stash proxy-groups with active proxy names, preserve pure
+     * DIRECT/REJECT policy groups and `use:` proxy-provider groups, cascade-prune empty
+     * groups until fixpoint, and rewrite rules referencing pruned groups to DIRECT so
+     * generated YAML never contains dangling references.
+     *
+     * @param array<string,mixed> $config
+     * @param string[] $proxyNames
+     */
+    public static function populateAndPruneClashGroups(array &$config, array $proxyNames): void
+    {
+        if (!isset($config['proxy-groups']) || !is_array($config['proxy-groups'])) {
+            $config['proxy-groups'] = [];
+            return;
+        }
+
+        $isRegex = static function ($candidate): bool {
+            return is_string($candidate) && $candidate !== '' && @preg_match($candidate, '') !== false;
+        };
+
+        $groups = [];
+        foreach ($config['proxy-groups'] as $group) {
+            if (!is_array($group)) {
+                continue;
+            }
+            $hasUse = !empty($group['use']) && is_array($group['use']);
+            $hasProxiesKey = array_key_exists('proxies', $group);
+            if ($hasUse && (!$hasProxiesKey || $group['proxies'] === null)) {
+                $groups[] = $group;
+                continue;
+            }
+
+            $existing = is_array($group['proxies'] ?? null) ? $group['proxies'] : [];
+            $hasRegex = false;
+            foreach ($existing as $src) {
+                if ($isRegex($src)) {
+                    $hasRegex = true;
+                    break;
+                }
+            }
+
+            if ($hasRegex) {
+                $resolved = [];
+                foreach ($existing as $src) {
+                    if ($isRegex($src)) {
+                        foreach ($proxyNames as $dst) {
+                            if (@preg_match($src, $dst) === 1) {
+                                $resolved[] = $dst;
+                            }
+                        }
+                    } else {
+                        $resolved[] = $src;
+                    }
+                }
+                $group['proxies'] = array_values(array_unique($resolved));
+            } elseif (self::isPureBuiltinPolicyGroup($group)) {
+                $group['proxies'] = array_values(array_unique($existing));
+            } else {
+                $group['proxies'] = array_values(array_unique(array_merge($existing, $proxyNames)));
+            }
+
+            $groups[] = $group;
+        }
+
+        // Iterative fixpoint pruning: removing an empty group can empty parent groups referencing it.
+        $removedNames = [];
+        do {
+            $newlyRemoved = [];
+            $kept = [];
+            foreach ($groups as $group) {
+                $hasUse = !empty($group['use']) && is_array($group['use']);
+                if (empty($group['proxies']) && !$hasUse) {
+                    if (isset($group['name']) && is_string($group['name'])) {
+                        $newlyRemoved[$group['name']] = true;
+                        $removedNames[$group['name']] = true;
+                    }
+                    continue;
+                }
+                $kept[] = $group;
+            }
+            $groups = $kept;
+
+            if (!empty($newlyRemoved)) {
+                foreach ($groups as &$group) {
+                    if (!isset($group['proxies']) || !is_array($group['proxies'])) {
+                        continue;
+                    }
+                    $group['proxies'] = array_values(array_filter(
+                        $group['proxies'],
+                        static function ($member) use ($newlyRemoved): bool {
+                            return !is_string($member) || !isset($newlyRemoved[$member]);
+                        }
+                    ));
+                }
+                unset($group);
+            }
+        } while (!empty($newlyRemoved));
+
+        $config['proxy-groups'] = array_values($groups);
+
+        if (!empty($removedNames) && isset($config['rules']) && is_array($config['rules'])) {
+            foreach ($config['rules'] as $idx => $rule) {
+                if (!is_string($rule)) {
+                    continue;
+                }
+                $parts = explode(',', $rule);
+                $count = count($parts);
+                if ($count < 2) {
+                    continue;
+                }
+                $type = strtoupper(trim($parts[0]));
+                if ($type === 'MATCH' || $type === 'FINAL') {
+                    $policyIdx = 1;
+                } elseif ($count >= 4 && strtolower(trim($parts[$count - 1])) === 'no-resolve') {
+                    $policyIdx = $count - 2;
+                } else {
+                    $policyIdx = $count - 1;
+                }
+                $policy = trim($parts[$policyIdx] ?? '');
+                if (isset($removedNames[$policy])) {
+                    $parts[$policyIdx] = 'DIRECT';
+                    $config['rules'][$idx] = implode(',', $parts);
+                }
+            }
+        }
     }
 
     /**

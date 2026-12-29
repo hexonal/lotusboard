@@ -42,12 +42,25 @@ class Shadowrocket
     }
 
     /**
+     * Sanitize proxy/group display names so `,`, `=`, and line breaks cannot break
+     * Shadowrocket's Surge-style INI `[Proxy]` / `[Proxy Group]` syntax.
+     */
+    public static function sanitizeIniName(string $name, string $fallback = 'Node'): string
+    {
+        $clean = str_replace(["\r", "\n"], ' ', $name);
+        $clean = str_replace([',', '='], '-', $clean);
+        $clean = trim(preg_replace('/\s+/', ' ', $clean) ?? $clean);
+        return $clean !== '' ? $clean : $fallback;
+    }
+
+    /**
      * 下发 Shadowrocket 的 .conf 配置(Surge 风格,含 [Rule] 分流规则)。
      */
     private function buildConf()
     {
         $user = $this->user;
-        $appName = config('v2board.app_name', 'V2Board');
+        $appName = (string)config('v2board.app_name', 'V2Board');
+        $safeAppName = self::sanitizeIniName($appName, 'V2Board');
 
         $confPath = null;
         foreach ([
@@ -64,12 +77,13 @@ class Shadowrocket
         }
 
         $proxies = '';
-        $proxyGroup = '';
+        $proxyNames = [];
         foreach ($this->servers as $rawItem) {
             $item = ServerNormalizer::normalize($rawItem);
             if (!self::isSupported($item)) {
                 continue;
             }
+            $item['name'] = self::sanitizeIniName((string)($item['name'] ?? 'Node'));
             switch ($item['type']) {
                 case 'vless':
                     $line = self::buildVless($user['uuid'], $item);
@@ -98,24 +112,145 @@ class Shadowrocket
             }
             if ($line === '') continue;
             $proxies .= $line;
-            $proxyGroup .= $item['name'] . ', ';
+            $proxyNames[] = $item['name'];
         }
 
         $config = file_get_contents($confPath);
         $subsUrl = Helper::getSubscribeUrl($user['token']);
-        $proxyGroupStr = rtrim($proxyGroup, ', ');
-        if ($proxyGroupStr === '') {
-            $proxyGroupStr = 'DIRECT';
-        }
+        $subsDomain = trim(ServerNormalizer::subscriptionDomain($subsUrl));
+        $proxyGroupStr = implode(', ', $proxyNames);
+
         $config = str_replace('$subs_link', $subsUrl, $config);
-        $config = str_replace('$subs_domain', ServerNormalizer::subscriptionDomain($subsUrl), $config);
+        $config = str_replace('$app_name', $safeAppName, $config);
+
+        if ($subsDomain === '') {
+            // Skip DOMAIN,$subs_domain,DIRECT entirely when host cannot be resolved rather than emitting DOMAIN,,DIRECT.
+            $config = preg_replace('/^[ \t]*DOMAIN(?:-[A-Z]+)?,\s*\$subs_domain\s*,[^\r\n]*\r?\n?/mi', '', $config) ?? $config;
+        } else {
+            $safeDomain = str_replace([',', '=', "\r", "\n", ' '], '', $subsDomain);
+            $config = str_replace('$subs_domain', $safeDomain, $config);
+        }
+
         $config = str_replace('$proxies', rtrim($proxies), $config);
-        $config = str_replace('$proxy_group', $proxyGroupStr, $config);
-        $config = str_replace('$app_name', $appName, $config);
+
+        if ($proxyGroupStr === '') {
+            $config = self::pruneEmptyProxyGroupsInConf($config);
+        } else {
+            $config = str_replace('$proxy_group', $proxyGroupStr, $config);
+        }
 
         return ServerNormalizer::makeResponse($config, 'text/plain; charset=utf-8', $user, $appName, [
             'Content-Disposition' => "attachment;filename*=UTF-8''" . rawurlencode($appName) . '.conf',
         ]);
+    }
+
+    /**
+     * When a user has zero available nodes, remove url-test/fallback/load-balance groups
+     * that would otherwise point to DIRECT, cascade-remove references from parent select
+     * groups, and fall back empty select groups to DIRECT.
+     */
+    private static function pruneEmptyProxyGroupsInConf(string $config): string
+    {
+        $lines = preg_split("/\r\n|\n|\r/", $config);
+        if (!is_array($lines)) {
+            return str_replace('$proxy_group', 'DIRECT', $config);
+        }
+
+        $section = '';
+        $groupLines = [];
+        foreach ($lines as $idx => $line) {
+            $trimmed = trim($line);
+            if ($trimmed !== '' && $trimmed[0] === '[' && substr($trimmed, -1) === ']') {
+                $section = strtolower($trimmed);
+                continue;
+            }
+            if ($section === '[proxy group]' && $trimmed !== '' && $trimmed[0] !== '#' && strpos($trimmed, '=') !== false) {
+                [$gName, $gDef] = array_map('trim', explode('=', $trimmed, 2));
+                $tokens = array_values(array_filter(array_map('trim', explode(',', $gDef)), static function ($t) {
+                    return $t !== '';
+                }));
+                if (empty($tokens)) {
+                    continue;
+                }
+                $type = strtolower(array_shift($tokens));
+                $members = [];
+                $options = [];
+                foreach ($tokens as $tok) {
+                    if (strpos($tok, '=') !== false) {
+                        $options[] = $tok;
+                    } else {
+                        $members[] = $tok;
+                    }
+                }
+                $groupLines[$idx] = [
+                    'name' => $gName,
+                    'type' => $type,
+                    'members' => $members,
+                    'options' => $options,
+                ];
+            }
+        }
+
+        $removedGroups = [];
+        $changed = true;
+        while ($changed) {
+            $changed = false;
+            foreach ($groupLines as $idx => &$g) {
+                $filtered = [];
+                foreach ($g['members'] as $m) {
+                    if ($m === '$proxy_group' || isset($removedGroups[$m])) {
+                        continue;
+                    }
+                    $filtered[] = $m;
+                }
+                $g['members'] = array_values(array_unique($filtered));
+                if (empty($g['members']) && in_array($g['type'], ['url-test', 'fallback', 'load-balance'], true)) {
+                    $removedGroups[$g['name']] = true;
+                    unset($groupLines[$idx]);
+                    $changed = true;
+                }
+            }
+            unset($g);
+        }
+
+        $section = '';
+        $out = [];
+        foreach ($lines as $idx => $line) {
+            $trimmed = trim($line);
+            if ($trimmed !== '' && $trimmed[0] === '[' && substr($trimmed, -1) === ']') {
+                $section = strtolower($trimmed);
+                $out[] = $line;
+                continue;
+            }
+            if ($section === '[proxy group]' && $trimmed !== '' && $trimmed[0] !== '#' && strpos($trimmed, '=') !== false) {
+                if (!isset($groupLines[$idx])) {
+                    continue;
+                }
+                $g = $groupLines[$idx];
+                $members = !empty($g['members']) ? $g['members'] : ['DIRECT'];
+                $parts = array_merge([$g['type']], $members, $g['options']);
+                $out[] = $g['name'] . ' = ' . implode(', ', $parts);
+                continue;
+            }
+            if ($section === '[rule]' && !empty($removedGroups) && $trimmed !== '' && $trimmed[0] !== '#') {
+                $parts = explode(',', $line);
+                $count = count($parts);
+                if ($count >= 2) {
+                    $ruleType = strtoupper(trim($parts[0]));
+                    $policyIdx = ($ruleType === 'FINAL' || $ruleType === 'MATCH')
+                        ? 1
+                        : (($count >= 4 && strtolower(trim($parts[$count - 1])) === 'no-resolve') ? $count - 2 : $count - 1);
+                    $policy = trim($parts[$policyIdx] ?? '');
+                    if (isset($removedGroups[$policy])) {
+                        $parts[$policyIdx] = 'DIRECT';
+                        $line = implode(',', $parts);
+                    }
+                }
+            }
+            $out[] = $line;
+        }
+
+        return implode("\n", $out);
     }
 
     /**
@@ -124,8 +259,10 @@ class Shadowrocket
     public static function buildVless($uuid, $server)
     {
         $server = ServerNormalizer::normalize($server);
+        $name = self::sanitizeIniName((string)($server['name'] ?? 'Node'));
+        $network = (string)($server['network'] ?? 'tcp');
         $config = [
-            "{$server['name']}=vless",
+            "{$name}=vless",
             "{$server['host']}",
             (string)ServerNormalizer::firstPort($server),
             "username={$uuid}",
@@ -169,11 +306,10 @@ class Shadowrocket
             }
         }
 
-        if (!empty($server['flow'])) {
+        if (!empty($server['flow']) && $network !== 'xhttp') {
             $config[] = "flow={$server['flow']}";
         }
 
-        $network = (string)($server['network'] ?? 'tcp');
         $ns = $server['network_settings'];
         if ($network === 'ws') {
             $config[] = 'ws=true';
@@ -214,15 +350,20 @@ class Shadowrocket
         }
 
         $config[] = 'tfo=true';
-        $config[] = 'udp=true';
+        $config[] = 'udp-relay=true';
         return implode(',', $config) . "\r\n";
     }
 
+    /**
+     * Build Shadowrocket `[Proxy]` INI Hysteria2 line.
+     * Note: `fast-open` is QUIC 0-RTT stream open and is intentionally decoupled from TCP `tfo`.
+     */
     public static function buildHysteria2($password, $server)
     {
         $server = ServerNormalizer::normalize($server);
+        $name = self::sanitizeIniName((string)($server['name'] ?? 'Node'));
         $config = [
-            "{$server['name']}=hysteria2",
+            "{$name}=hysteria2",
             "{$server['host']}",
             (string)ServerNormalizer::firstPort($server),
             "password={$password}",
@@ -239,14 +380,15 @@ class Shadowrocket
         $mport = ServerNormalizer::portHoppingRange($server);
         if ($mport !== null) {
             $config[] = "mport={$mport}";
+            $config[] = 'hop-interval=' . ServerNormalizer::hopIntervalSeconds($server, 30);
         }
         if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
-            $config[] = "download-bandwidth={$server['up_mbps']}";
+            $config[] = 'download-bandwidth=' . (int)$server['up_mbps'];
         }
         if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
-            $config[] = "upload-bandwidth={$server['down_mbps']}";
+            $config[] = 'upload-bandwidth=' . (int)$server['down_mbps'];
         }
-        if (ServerNormalizer::tfo($server) === true) {
+        if (ServerNormalizer::fastOpen($server) !== false) {
             $config[] = 'fast-open=true';
         }
         $config[] = 'udp-relay=true';
@@ -256,9 +398,10 @@ class Shadowrocket
     public static function buildTuic($password, $server)
     {
         $server = ServerNormalizer::normalize($server);
+        $name = self::sanitizeIniName((string)($server['name'] ?? 'Node'));
         $alpn = ServerNormalizer::alpn($server, ['h3'])[0];
         $config = [
-            "{$server['name']}=tuic-v5",
+            "{$name}=tuic-v5",
             "{$server['host']}",
             (string)ServerNormalizer::firstPort($server),
             "uuid={$password}",
@@ -278,8 +421,9 @@ class Shadowrocket
     public static function buildAnyTLS($password, $server)
     {
         $server = ServerNormalizer::normalize($server);
+        $name = self::sanitizeIniName((string)($server['name'] ?? 'Node'));
         $config = [
-            "{$server['name']}=anytls",
+            "{$name}=anytls",
             "{$server['host']}",
             (string)ServerNormalizer::firstPort($server),
             "password={$password}",
@@ -314,11 +458,86 @@ class Shadowrocket
             }
             if ($server['type'] === 'vmess') {
                 $uri .= self::buildVmessUri($user['uuid'], $server);
+            } elseif ($server['type'] === 'vless') {
+                $uri .= self::buildVlessUri($user['uuid'], $server);
+            } elseif ($server['type'] === 'hysteria2' || ($server['type'] === 'hysteria' && (int)($server['version'] ?? 1) === 2)) {
+                $uri .= self::buildHysteria2Uri($user['uuid'], $server);
             } else {
                 $uri .= Helper::buildUri($user['uuid'], $server, ['include_finalmask' => false]);
             }
         }
         return ServerNormalizer::makeResponse(base64_encode($uri), 'text/plain; charset=utf-8', $user, $appName);
+    }
+
+    /**
+     * Append Shadowrocket-specific query parameters to a standard URI without polluting shared Helper::build*Uri().
+     */
+    private static function appendUriParams(string $uri, array $extraParams): string
+    {
+        $extraParams = array_filter($extraParams, static function ($v) {
+            return $v !== null && $v !== '';
+        });
+        if ($uri === '' || empty($extraParams)) {
+            return $uri;
+        }
+        $trimmed = rtrim($uri, "\r\n");
+        $hashPos = strpos($trimmed, '#');
+        $base = $hashPos === false ? $trimmed : substr($trimmed, 0, $hashPos);
+        $fragment = $hashPos === false ? '' : substr($trimmed, $hashPos);
+        $sep = strpos($base, '?') === false ? '?' : '&';
+        $extraQuery = http_build_query($extraParams, '', '&', PHP_QUERY_RFC3986);
+        return "{$base}{$sep}{$extraQuery}{$fragment}\r\n";
+    }
+
+    /**
+     * Shadowrocket `?list=1` VLESS URI: extends standard Xray URI with Shadowrocket-only
+     * parameters (`tfo=1`, `udp=1`, `peer=`) scoped strictly to Shadowrocket.
+     */
+    public static function buildVlessUri($uuid, $server): string
+    {
+        $server = ServerNormalizer::normalize($server);
+        $baseUri = Helper::buildVlessUri($uuid, $server, ['include_finalmask' => false]);
+        if ($baseUri === '') {
+            return '';
+        }
+        $extra = [
+            'tfo' => 1,
+            'udp' => 1,
+        ];
+        if (ServerNormalizer::tlsMode($server) > 0) {
+            $sni = ServerNormalizer::serverName($server);
+            if ($sni !== '') {
+                $extra['peer'] = $sni;
+            }
+        }
+        return self::appendUriParams($baseUri, $extra);
+    }
+
+    /**
+     * Shadowrocket `?list=1` Hysteria2 URI: adds client-perspective `upmbps`/`downmbps`,
+     * `hop-interval` (when port hopping is configured), and `fast-open=1` strictly inside Shadowrocket.
+     */
+    public static function buildHysteria2Uri($password, $server): string
+    {
+        $server = ServerNormalizer::normalize($server);
+        $baseUri = Helper::buildHysteria2Uri($password, $server);
+        if ($baseUri === '') {
+            return '';
+        }
+        $extra = [];
+        if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
+            $extra['upmbps'] = (int)$server['down_mbps'];
+        }
+        if (!empty($server['up_mbps']) && (int)$server['up_mbps'] > 0) {
+            $extra['downmbps'] = (int)$server['up_mbps'];
+        }
+        if (ServerNormalizer::portHoppingRange($server) !== null) {
+            $extra['hop-interval'] = ServerNormalizer::hopIntervalSeconds($server, 30);
+        }
+        if (ServerNormalizer::fastOpen($server) !== false) {
+            $extra['fast-open'] = 1;
+        }
+        return self::appendUriParams($baseUri, $extra);
     }
 
     /** 节点列表模式专用: 拼 vmess:// 分享链接 */

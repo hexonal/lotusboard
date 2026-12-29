@@ -155,9 +155,19 @@ class AppConfigTest extends TestCase
     public function testIneligibleUsersCannotReceiveNodes(array $overrides)
     {
         $this->servers->shouldNotReceive('getAvailableServers');
-        $config = $this->getConfig($this->user($overrides));
+        $request = Request::create('/api/v1/client/app/getConfig');
+        $request->merge(['user' => $this->user($overrides)]);
+        $response = (new AppController())->getConfig($request);
+        $this->assertSame(200, $response->getStatusCode());
+        $rawYaml = $response->getContent();
+        // Empty sequences must dump as [] (not {}) via Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE
+        $this->assertStringContainsString('proxies: []', $rawYaml);
+        $this->assertStringContainsString('proxy-groups: []', $rawYaml);
+
+        $config = Yaml::parse($rawYaml);
         $this->assertSame([], $config['proxies']);
-        $this->assertSame([], $config['proxy-groups'][1]['proxies']);
+        $this->assertSame([], $config['proxy-groups']);
+        $this->assertSame(['RULE-SET,Local,DIRECT', 'MATCH,DIRECT'], $config['rules']);
     }
 
     public function unavailableUsers(): array
@@ -167,6 +177,91 @@ class AppConfigTest extends TestCase
             [['expired_at' => 1]],
             [['u' => 600, 'd' => 400]],
         ];
+    }
+
+    public function testSupportsHysteria2TuicAnytlsAndModernSs2022()
+    {
+        $user = $this->user();
+        $this->servers->shouldReceive('getAvailableServers')->once()->with($user)->andReturn([
+            [
+                'type' => 'v2node', 'protocol' => 'hysteria2', 'name' => 'jp-hy2',
+                'host' => 'jp.example.com', 'port' => '30000-35000', 'mport' => '30000-35000',
+                'obfs' => 'salamander', 'obfs_password' => 'secret',
+                'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
+                'network_settings' => [
+                    'hop_interval' => '15-30',
+                    'quic_params' => [
+                        'bbr_profile' => 'aggressive',
+                        'init_stream_receive_window' => 8388608,
+                        'max_stream_receive_window' => 16777216,
+                        'init_conn_receive_window' => 20971520,
+                        'max_conn_receive_window' => 41943040,
+                    ],
+                ],
+            ],
+            [
+                'type' => 'v2node', 'protocol' => 'tuic', 'name' => 'tuic-node',
+                'host' => 'tuic.example.com', 'port' => 443,
+            ],
+            [
+                'type' => 'v2node', 'protocol' => 'anytls', 'name' => 'anytls-node',
+                'host' => 'any.example.com', 'port' => 443,
+            ],
+            [
+                'type' => 'shadowsocks', 'name' => 'ss2022-node', 'host' => 'ss.example.com',
+                'port' => 8388, 'cipher' => '2022-blake3-aes-256-gcm', 'created_at' => 1700000000,
+            ],
+        ]);
+
+        $config = $this->getConfig($user);
+        $byName = array_column($config['proxies'], null, 'name');
+        $this->assertSame(['jp-hy2', 'tuic-node', 'anytls-node', 'ss2022-node'], array_keys($byName));
+        $this->assertSame('hysteria2', $byName['jp-hy2']['type']);
+        $this->assertSame('30000-35000', $byName['jp-hy2']['ports']);
+        $this->assertSame('15-30', $byName['jp-hy2']['hop-interval']);
+        $this->assertSame('aggressive', $byName['jp-hy2']['bbr-profile']);
+        $this->assertSame(8388608, $byName['jp-hy2']['initial-stream-receive-window']);
+        $this->assertArrayNotHasKey('fast-open', $byName['jp-hy2']);
+        $this->assertSame('tuic', $byName['tuic-node']['type']);
+        $this->assertSame('anytls', $byName['anytls-node']['type']);
+        $this->assertSame('ss', $byName['ss2022-node']['type']);
+    }
+
+    public function testSkipsBuiltinRejectDirectGroupsAndCascadesEmptyGroups()
+    {
+        file_put_contents($this->root . '/resources/rules/custom.app.clash.yaml', Yaml::dump([
+            'proxies' => null,
+            'proxy-groups' => [
+                ['name' => '$app_name', 'type' => 'select', 'proxies' => ['🚀 节点选择', '🇭🇰 香港']],
+                ['name' => '🚀 节点选择', 'type' => 'select', 'proxies' => ['🇭🇰 香港', '♻️ 自动选择']],
+                ['name' => '♻️ 自动选择', 'type' => 'url-test', 'proxies' => [], 'url' => 'https://www.gstatic.com/generate_204', 'interval' => 300],
+                ['name' => '🇭🇰 香港', 'type' => 'select', 'proxies' => ['/香港|HK/']],
+                ['name' => 'EmptyParent', 'type' => 'select', 'proxies' => ['🇭🇰 香港', '/台湾|TW/']],
+                ['name' => '📻 流媒体CN', 'type' => 'select', 'proxies' => ['DIRECT']],
+                ['name' => '🇨🇳 国内', 'type' => 'select', 'proxies' => ['DIRECT', 'REJECT']],
+                ['name' => '🛑 广告拦截', 'type' => 'select', 'proxies' => ['REJECT', 'DIRECT']],
+            ],
+            'rules' => ['RULE-SET,Local,EmptyParent', 'MATCH,🚀 节点选择'],
+        ], 8));
+
+        $user = $this->user();
+        $this->servers->shouldReceive('getAvailableServers')->once()->with($user)
+            ->andReturn([$this->server('v2node', ['protocol' => 'vless', 'name' => 'jp-node'])]);
+
+        $config = $this->getConfig($user);
+        $groupsByName = array_column($config['proxy-groups'], null, 'name');
+
+        // Pure REJECT/DIRECT groups must NOT receive proxy nodes
+        $this->assertSame(['REJECT', 'DIRECT'], $groupsByName['🛑 广告拦截']['proxies']);
+        $this->assertSame(['DIRECT', 'REJECT'], $groupsByName['🇨🇳 国内']['proxies']);
+        // Single-DIRECT media group keeps proxy node option
+        $this->assertSame(['DIRECT', 'jp-node'], $groupsByName['📻 流媒体CN']['proxies']);
+        // Unmatched regex group & its empty parent must be cascade-pruned without dangling refs
+        $this->assertArrayNotHasKey('🇭🇰 香港', $groupsByName);
+        $this->assertArrayNotHasKey('EmptyParent', $groupsByName);
+        $this->assertNotContains('🇭🇰 香港', $groupsByName['🚀 节点选择']['proxies']);
+        $this->assertNotContains('🇭🇰 香港', $groupsByName['Panel: "App"']['proxies']);
+        $this->assertSame(['RULE-SET,Local,DIRECT', 'MATCH,🚀 节点选择'], $config['rules']);
     }
 
     public function testDefaultTemplateFallbackSupportsVless()

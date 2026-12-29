@@ -29,64 +29,26 @@ class Clash
         } else {
             $config = Yaml::parseFile($defaultConfig);
         }
+        if (!is_array($config)) {
+            $config = ['proxies' => [], 'proxy-groups' => []];
+        }
         $proxy = [];
         $proxies = [];
 
+        // Delegate protocol construction to ClashMeta::buildProxy() so flag=clash clients
+        // (which run Mihomo-compatible kernels and load custom.clash.yaml) receive all active
+        // modern nodes (VLESS+Reality, Hysteria2, TUIC, AnyTLS, SS-2022, VMess, Trojan)
+        // instead of emitting 0 proxies and breaking proxy-group references.
         foreach ($servers as $rawItem) {
-            $item = ServerNormalizer::normalize($rawItem);
-            if (ServerNormalizer::isXmc($item)) {
-                continue;
-            }
-            $network = (string)($item['network'] ?? 'tcp');
-            if (in_array($network, ['httpupgrade', 'xhttp'], true)) {
-                continue;
-            }
-            if (ServerNormalizer::echMode($item) !== null) {
-                continue;
-            }
-
-            if ($item['type'] === 'shadowsocks'
-                && in_array($item['cipher'], [
-                    'aes-128-gcm',
-                    'aes-192-gcm',
-                    'aes-256-gcm',
-                    'chacha20-ietf-poly1305',
-                ], true)
-            ) {
-                $proxy[] = self::buildShadowsocks($user['uuid'], $item);
-                $proxies[] = $item['name'];
-            } elseif ($item['type'] === 'vmess') {
-                $proxy[] = self::buildVmess($user['uuid'], $item);
-                $proxies[] = $item['name'];
-            } elseif ($item['type'] === 'trojan' && !ServerNormalizer::isReality($item)) {
-                $proxy[] = self::buildTrojan($user['uuid'], $item);
-                $proxies[] = $item['name'];
+            $built = ClashMeta::buildProxy($user['uuid'], $rawItem);
+            if ($built !== null) {
+                $proxy[] = $built;
+                $proxies[] = $built['name'];
             }
         }
 
         $config['proxies'] = array_merge(is_array($config['proxies'] ?? null) ? $config['proxies'] : [], $proxy);
-        foreach ($config['proxy-groups'] as $k => $v) {
-            if (!is_array($config['proxy-groups'][$k]['proxies'])) $config['proxy-groups'][$k]['proxies'] = [];
-            $isFilter = false;
-            foreach ($config['proxy-groups'][$k]['proxies'] as $src) {
-                foreach ($proxies as $dst) {
-                    if (!$this->isRegex($src)) continue;
-                    $isFilter = true;
-                    $config['proxy-groups'][$k]['proxies'] = array_values(array_diff($config['proxy-groups'][$k]['proxies'], [$src]));
-                    if ($this->isMatch($src, $dst)) {
-                        array_push($config['proxy-groups'][$k]['proxies'], $dst);
-                    }
-                }
-                if ($isFilter) continue;
-            }
-            if ($isFilter) continue;
-            $config['proxy-groups'][$k]['proxies'] = array_merge($config['proxy-groups'][$k]['proxies'], $proxies);
-        }
-
-        $config['proxy-groups'] = array_filter($config['proxy-groups'], function ($group) {
-            return !empty($group['proxies']);
-        });
-        $config['proxy-groups'] = array_values($config['proxy-groups']);
+        ServerNormalizer::populateAndPruneClashGroups($config, $proxies);
 
         $yaml = Yaml::dump($config, 2, 4, Yaml::DUMP_EMPTY_ARRAY_AS_SEQUENCE);
         $yaml = str_replace('$app_name', $appName, $yaml);

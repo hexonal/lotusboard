@@ -29,6 +29,9 @@ class Stash
         } else {
             $config = Yaml::parseFile($defaultConfig);
         }
+        if (!is_array($config)) {
+            $config = ['proxies' => [], 'proxy-groups' => []];
+        }
         $proxy = [];
         $proxies = [];
 
@@ -71,27 +74,7 @@ class Stash
         }
 
         $config['proxies'] = array_merge(is_array($config['proxies'] ?? null) ? $config['proxies'] : [], $proxy);
-        foreach ($config['proxy-groups'] as $k => $v) {
-            if (!is_array($config['proxy-groups'][$k]['proxies'])) continue;
-            $isFilter = false;
-            foreach ($config['proxy-groups'][$k]['proxies'] as $src) {
-                foreach ($proxies as $dst) {
-                    if (!$this->isRegex($src)) continue;
-                    $isFilter = true;
-                    $config['proxy-groups'][$k]['proxies'] = array_values(array_diff($config['proxy-groups'][$k]['proxies'], [$src]));
-                    if ($this->isMatch($src, $dst)) {
-                        array_push($config['proxy-groups'][$k]['proxies'], $dst);
-                    }
-                }
-                if ($isFilter) continue;
-            }
-            if ($isFilter) continue;
-            $config['proxy-groups'][$k]['proxies'] = array_merge($config['proxy-groups'][$k]['proxies'], $proxies);
-        }
-        $config['proxy-groups'] = array_filter($config['proxy-groups'], function ($group) {
-            return !empty($group['proxies']);
-        });
-        $config['proxy-groups'] = array_values($config['proxy-groups']);
+        ServerNormalizer::populateAndPruneClashGroups($config, $proxies);
 
         $subsDomain = ServerNormalizer::subscriptionDomain();
         if ($subsDomain !== '' && isset($config['rules']) && is_array($config['rules'])) {
@@ -249,6 +232,7 @@ class Stash
     public static function buildVless($uuid, $server)
     {
         $server = ServerNormalizer::normalize($server);
+        $network = (string)($server['network'] ?? 'tcp');
         $array = [
             'name' => $server['name'],
             'type' => 'vless',
@@ -256,9 +240,11 @@ class Stash
             'port' => ServerNormalizer::firstPort($server),
             'uuid' => $uuid,
             'udp' => true,
+            'packet-encoding' => 'xudp',
         ];
 
-        if (!empty($server['flow'])) {
+        // XTLS Vision flow is incompatible with XHTTP transport; suppress misconfigured flow.
+        if (!empty($server['flow']) && $network !== 'xhttp') {
             $array['flow'] = $server['flow'];
         }
 
@@ -271,17 +257,25 @@ class Stash
                 $array['servername'] = $sni;
             }
             $alpn = ServerNormalizer::alpn($server);
-            if (empty($alpn) && ((string)($server['network'] ?? 'tcp')) === 'xhttp') {
+            if (empty($alpn) && $network === 'xhttp') {
                 $alpn = ['h2'];
             }
             if (!empty($alpn)) {
                 $array['alpn'] = $alpn;
             }
             if ($tlsMode === 2) {
-                $array['reality-opts'] = [
+                $ts = ServerNormalizer::tlsSettings($server);
+                $realityOpts = [
                     'public-key' => ServerNormalizer::publicKey($server),
                     'short-id' => ServerNormalizer::shortId($server),
                 ];
+                $supportPq = array_key_exists('support_x25519mlkem768', $ts)
+                    ? filter_var($ts['support_x25519mlkem768'], FILTER_VALIDATE_BOOLEAN)
+                    : true;
+                if ($supportPq) {
+                    $realityOpts['support-x25519mlkem768'] = true;
+                }
+                $array['reality-opts'] = $realityOpts;
                 $array['client-fingerprint'] = ServerNormalizer::fingerprint($server, 'chrome');
             } else {
                 $array['skip-cert-verify'] = ServerNormalizer::allowInsecure($server);
@@ -293,7 +287,6 @@ class Stash
             }
         }
 
-        $network = (string)($server['network'] ?? 'tcp');
         $ns = $server['network_settings'];
 
         if ($network === 'tcp') {
@@ -435,6 +428,7 @@ class Stash
                     $dlReality = [
                         'public-key' => (string)($dl['realitySettings']['publicKey'] ?? $dl['realitySettings']['public_key'] ?? ''),
                         'short-id' => (string)($dl['realitySettings']['shortId'] ?? $dl['realitySettings']['short_id'] ?? ''),
+                        'support-x25519mlkem768' => true,
                     ];
                     if (!empty($dl['realitySettings']['fingerprint'])) {
                         $dlOpts['client-fingerprint'] = (string)$dl['realitySettings']['fingerprint'];
@@ -542,11 +536,11 @@ class Stash
             'type' => 'hysteria',
             'server' => $server['host'],
             'port' => ServerNormalizer::firstPort($server),
-            'auth_str' => $password,
+            'auth-str' => $password,
             'udp' => true,
             'skip-cert-verify' => ServerNormalizer::allowInsecure($server),
-            'up' => $server['down_mbps'] ?? 0,
-            'down' => $server['up_mbps'] ?? 0,
+            'up-speed' => (int)($server['down_mbps'] ?? 0),
+            'down-speed' => (int)($server['up_mbps'] ?? 0),
             'protocol' => 'udp',
         ];
         $ports = ServerNormalizer::portHoppingRange($server);
@@ -566,12 +560,14 @@ class Stash
     public static function buildHysteria2($password, $server)
     {
         $server = ServerNormalizer::normalize($server);
+        // stash.wiki Proxy Types specifies `auth` (not `password`) for type: hysteria2;
+        // undocumented Mihomo-only `cwnd` is intentionally omitted.
         $array = [
             'name' => $server['name'],
             'type' => 'hysteria2',
             'server' => $server['host'],
             'port' => ServerNormalizer::firstPort($server),
-            'password' => $password,
+            'auth' => $password,
             'skip-cert-verify' => ServerNormalizer::allowInsecure($server),
             'udp' => true,
         ];
@@ -582,15 +578,14 @@ class Stash
         $ports = ServerNormalizer::portHoppingRange($server);
         if ($ports !== null) {
             $array['ports'] = $ports;
-            $array['hop-interval'] = ServerNormalizer::hopInterval($server, 30);
+            $array['hop-interval'] = ServerNormalizer::hopIntervalSeconds($server, 30);
         }
-        $cwnd = ServerNormalizer::cwnd($server);
-        if ($cwnd !== null) {
-            $array['cwnd'] = $cwnd;
+        $fastOpen = ServerNormalizer::fastOpen($server);
+        if ($fastOpen === null) {
+            $fastOpen = ServerNormalizer::tfo($server);
         }
-        $tfo = ServerNormalizer::tfo($server);
-        if ($tfo !== null) {
-            $array['fast-open'] = $tfo;
+        if ($fastOpen !== null) {
+            $array['fast-open'] = $fastOpen;
         }
         if (!empty($server['down_mbps']) && (int)$server['down_mbps'] > 0) {
             $array['up-speed'] = (int)$server['down_mbps'];
@@ -619,6 +614,7 @@ class Stash
             'server' => $server['host'],
             'port' => ServerNormalizer::firstPort($server),
             'password' => $password,
+            'udp' => true,
             'alpn' => ServerNormalizer::alpn($server, ['h2', 'http/1.1']),
             'skip-cert-verify' => ServerNormalizer::allowInsecure($server),
             'idle-session-check-interval' => $session['idle_session_check_interval'],

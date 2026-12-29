@@ -289,30 +289,50 @@ class ProtocolSubscriptionTest extends TestCase
         $hy2Tuned = ClashMeta::buildHysteria2($uuid, [
             'type' => 'hysteria2', 'name' => 'Hy2-Tuned', 'host' => 'hy2.example.com',
             'port' => '443', 'mport' => '20000-30000',
-            'network_settings' => ['hop_interval' => 15, 'cwnd' => 64, 'tfo' => true],
+            'network_settings' => [
+                'hop_interval' => '15-30',
+                'cwnd' => 64,
+                'tfo' => true,
+                'quic_params' => [
+                    'bbr_profile' => 'aggressive',
+                    'init_stream_receive_window' => 8388608,
+                    'max_stream_receive_window' => 16777216,
+                    'init_conn_receive_window' => 20971520,
+                    'max_conn_receive_window' => 41943040,
+                ],
+            ],
         ]);
-        $this->assertSame(15, $hy2Tuned['hop-interval']);
+        $this->assertSame('15-30', $hy2Tuned['hop-interval']);
         $this->assertSame(64, $hy2Tuned['cwnd']);
-        $this->assertTrue($hy2Tuned['fast-open']);
+        $this->assertArrayNotHasKey('fast-open', $hy2Tuned);
+        $this->assertSame('aggressive', $hy2Tuned['bbr-profile']);
+        $this->assertSame(8388608, $hy2Tuned['initial-stream-receive-window']);
+        $this->assertSame(16777216, $hy2Tuned['max-stream-receive-window']);
+        $this->assertSame(20971520, $hy2Tuned['initial-connection-receive-window']);
+        $this->assertSame(41943040, $hy2Tuned['max-connection-receive-window']);
 
-        // Stash mirrors AnyTLS warm pool & TUIC heartbeat & Hy2 cwnd
+        // Stash mirrors AnyTLS warm pool (with udp=true) & TUIC heartbeat
         $stashAny = Stash::buildAnyTLS($uuid, ['type' => 'anytls', 'name' => 'S-Any', 'host' => 'a.com', 'port' => 443]);
         $this->assertSame(2, $stashAny['min-idle-session']);
         $this->assertSame(60, $stashAny['idle-session-timeout']);
+        $this->assertTrue($stashAny['udp']);
         $stashTuic = Stash::buildTuic($uuid, ['type' => 'tuic', 'name' => 'S-Tuic', 'host' => 't.com', 'port' => 443]);
         $this->assertSame(10000, $stashTuic['heartbeat-interval']);
 
-        // Stash & Shadowrocket Hysteria2 bandwidth (up/down Brutal) + port hopping + obfs
+        // Stash & Shadowrocket Hysteria2 auth/bandwidth (up/down Brutal) + port hopping + obfs
         $stashHy2 = Stash::buildHysteria2($uuid, [
             'type' => 'hysteria2', 'name' => 'S-Hy2', 'host' => 'hy2.example.com',
             'port' => '30000-35000', 'mport' => '30000-35000',
             'obfs' => 'salamander', 'obfs_password' => 'secret',
             'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
-            'network_settings' => ['hop_interval' => 30, 'tfo' => true],
+            'network_settings' => ['hop_interval' => '15-30', 'cwnd' => 64, 'fast_open' => true],
         ]);
+        $this->assertSame($uuid, $stashHy2['auth']);
+        $this->assertArrayNotHasKey('password', $stashHy2);
+        $this->assertArrayNotHasKey('cwnd', $stashHy2);
         $this->assertSame(30000, $stashHy2['port']);
         $this->assertSame('30000-35000', $stashHy2['ports']);
-        $this->assertSame(30, $stashHy2['hop-interval']);
+        $this->assertSame(15, $stashHy2['hop-interval']);
         $this->assertSame(50, $stashHy2['up-speed']);
         $this->assertSame(100, $stashHy2['down-speed']);
         $this->assertTrue($stashHy2['fast-open']);
@@ -322,12 +342,14 @@ class ProtocolSubscriptionTest extends TestCase
             'port' => '30000-35000', 'mport' => '30000-35000',
             'obfs' => 'salamander', 'obfs_password' => 'secret',
             'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
-            'network_settings' => ['tfo' => true],
+            'network_settings' => ['hop_interval' => '15-30'],
         ]);
         $this->assertStringContainsString('mport=30000-35000', $srHy2);
+        $this->assertStringContainsString('hop-interval=15', $srHy2);
         $this->assertStringContainsString('download-bandwidth=100', $srHy2);
         $this->assertStringContainsString('upload-bandwidth=50', $srHy2);
         $this->assertStringContainsString('fast-open=true', $srHy2);
+        $this->assertStringContainsString('udp-relay=true', $srHy2);
 
         // Stash full XHTTP support (padding, layout, reuse-settings/XMUX, download-settings with sni)
         $stashXhttp = Stash::buildVless($uuid, [
@@ -623,5 +645,350 @@ class ProtocolSubscriptionTest extends TestCase
         ]);
         $this->assertStringStartsWith('anytls://', $anytlsUri);
         $this->assertStringNotContainsString('type=tcp', $anytlsUri);
+    }
+
+    public function testServerNormalizerHopIntervalRangeAndValidation(): void
+    {
+        $this->assertSame(30, ServerNormalizer::hopInterval([]));
+        $this->assertSame(30, ServerNormalizer::hopInterval(['hop_interval' => 30]));
+        $this->assertSame(45, ServerNormalizer::hopInterval(['hop_interval' => '45']));
+        $this->assertSame(5, ServerNormalizer::hopInterval(['hop_interval' => 2]));
+        $this->assertSame('15-30', ServerNormalizer::hopInterval(['hop_interval' => '15-30']));
+        $this->assertSame('10-25', ServerNormalizer::hopInterval(['network_settings' => ['hopInterval' => ' 10 - 25 ']]));
+        $this->assertSame('5-12', ServerNormalizer::hopInterval(['hop_interval' => '2-12']));
+        $this->assertSame(5, ServerNormalizer::hopInterval(['hop_interval' => '2-4']));
+
+        // Abnormal / invalid values must safely fall back to default
+        foreach (['0', '-5', '0-30', '30-15', '-5-15', '10-20-30', 'abc', '15s', ' '] as $bad) {
+            $this->assertSame(30, ServerNormalizer::hopInterval(['hop_interval' => $bad], 30), "Failed fallback for: {$bad}");
+        }
+
+        // Single-integer clients (Singbox / Surge / Loon / Stash / Shadowrocket) get safe integer seconds
+        $this->assertSame(15, ServerNormalizer::hopIntervalSeconds(['hop_interval' => '15-30']));
+        $this->assertSame(20, ServerNormalizer::hopIntervalSeconds(['hop_interval' => 20]));
+
+        $uuid = $this->sampleUser()['uuid'];
+        $rangeHy2 = [
+            'type' => 'hysteria2', 'name' => 'RangeHy2', 'host' => 'hy2.example.com',
+            'port' => '30000-35000', 'mport' => '30000-35000',
+            'network_settings' => ['hop_interval' => '15-30'],
+        ];
+        $sb = new Singbox($this->sampleUser(), [$rangeHy2], ['version' => '1.14.6']);
+        $buildProxies = new \ReflectionMethod($sb, 'buildProxies');
+        $proxies = array_column($buildProxies->invoke($sb), null, 'tag');
+        $this->assertSame('15s', $proxies['RangeHy2']['hop_interval']);
+        $this->assertStringContainsString('port-hopping-interval=15', Surge::buildHysteria($uuid, $rangeHy2));
+        $this->assertStringContainsString('hop-interval=15', Loon::buildHysteria($uuid, $rangeHy2));
+    }
+
+    public function testStashVlessPqRealityXudpFlowGuardAndHysteriaV1Keys(): void
+    {
+        $uuid = $this->sampleUser()['uuid'];
+
+        // VLESS + REALITY + TCP keeps flow, sets packet-encoding=xudp & support-x25519mlkem768=true
+        $tcpReality = Stash::buildVless($uuid, [
+            'type' => 'vless', 'name' => 'JP-Vision', 'host' => 'jp.example.com', 'port' => 443,
+            'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp',
+            'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-1', 'short_id' => 'sid1'],
+        ]);
+        $this->assertSame('xudp', $tcpReality['packet-encoding']);
+        $this->assertSame('xtls-rprx-vision', $tcpReality['flow']);
+        $this->assertTrue($tcpReality['reality-opts']['support-x25519mlkem768']);
+
+        // Explicit support_x25519mlkem768=false is respected
+        $pqDisabled = Stash::buildVless($uuid, [
+            'type' => 'vless', 'name' => 'JP-NoPQ', 'host' => 'jp.example.com', 'port' => 443,
+            'tls' => 2, 'network' => 'tcp',
+            'tls_settings' => [
+                'server_name' => 'www.apple.com', 'public_key' => 'pbk-1', 'short_id' => 'sid1',
+                'support_x25519mlkem768' => false,
+            ],
+        ]);
+        $this->assertArrayNotHasKey('support-x25519mlkem768', $pqDisabled['reality-opts']);
+
+        // VLESS + XHTTP suppresses misconfigured flow and adds support-x25519mlkem768 on download-settings
+        $xhttpReality = Stash::buildVless($uuid, $this->vlessRealityXhttpServer());
+        $this->assertSame('xudp', $xhttpReality['packet-encoding']);
+        $this->assertArrayNotHasKey('flow', $xhttpReality);
+        $this->assertTrue($xhttpReality['reality-opts']['support-x25519mlkem768']);
+        $this->assertTrue($xhttpReality['xhttp-opts']['download-settings']['reality-opts']['support-x25519mlkem768']);
+
+        // Legacy Hysteria v1 uses stash.wiki auth-str / up-speed / down-speed keys
+        $hy1 = Stash::buildHysteria($uuid, [
+            'type' => 'hysteria', 'version' => 1, 'name' => 'Hy1', 'host' => 'hy1.example.com',
+            'port' => 443, 'up_mbps' => 100, 'down_mbps' => 50,
+        ]);
+        $this->assertSame($uuid, $hy1['auth-str']);
+        $this->assertArrayNotHasKey('auth_str', $hy1);
+        $this->assertSame(50, $hy1['up-speed']);
+        $this->assertSame(100, $hy1['down-speed']);
+        $this->assertArrayNotHasKey('up', $hy1);
+        $this->assertArrayNotHasKey('down', $hy1);
+    }
+
+    public function testShadowrocketVlessHysteria2ConfAndNodeListIsolation(): void
+    {
+        $uuid = $this->sampleUser()['uuid'];
+
+        // buildVless uses udp-relay=true (never udp=true), sanitizes name, suppresses flow on xhttp
+        $srVless = Shadowrocket::buildVless($uuid, [
+            'type' => 'v2node', 'protocol' => 'vless', 'name' => 'JP,Node=1',
+            'host' => 'jp.example.com', 'port' => 40055, 'tls' => 2,
+            'flow' => 'xtls-rprx-vision', 'network' => 'tcp',
+            'tls_settings' => [
+                'server_name' => 'www.apple.com', 'public_key' => 'pbk-test',
+                'short_id' => 'abcd1234', 'fingerprint' => 'chrome',
+            ],
+        ]);
+        $this->assertStringStartsWith('JP-Node-1=vless,jp.example.com,40055,username=' . $uuid, $srVless);
+        $this->assertStringContainsString('udp-relay=true', $srVless);
+        $this->assertStringNotContainsString(',udp=true', $srVless);
+        $this->assertStringContainsString('security=reality,pbk=pbk-test,sid=abcd1234,fp=chrome', $srVless);
+        $this->assertStringContainsString('flow=xtls-rprx-vision', $srVless);
+
+        $srVlessXhttp = Shadowrocket::buildVless($uuid, $this->vlessRealityXhttpServer());
+        $this->assertStringContainsString('obfs=xhttp', $srVlessXhttp);
+        $this->assertStringNotContainsString('flow=xtls-rprx-vision', $srVlessXhttp);
+
+        // buildHysteria2 decouples QUIC fast-open from TCP tfo
+        $hy2NoTfo = Shadowrocket::buildHysteria2($uuid, [
+            'type' => 'hysteria2', 'name' => 'jp-hy2,test=1', 'host' => 'jp.example.com',
+            'port' => '30000-35000', 'mport' => '30000-35000',
+            'obfs' => 'salamander', 'obfs_password' => 'secret',
+            'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
+            'network_settings' => ['tfo' => false],
+        ]);
+        $this->assertStringStartsWith('jp-hy2-test-1=hysteria2,', $hy2NoTfo);
+        $this->assertStringContainsString('hop-interval=30', $hy2NoTfo);
+        $this->assertStringContainsString('fast-open=true', $hy2NoTfo);
+
+        $hy2FastOpenOff = Shadowrocket::buildHysteria2($uuid, [
+            'type' => 'hysteria2', 'name' => 'jp-hy2-off', 'host' => 'jp.example.com',
+            'port' => 443, 'network_settings' => ['fast_open' => false, 'tfo' => true],
+        ]);
+        $this->assertStringNotContainsString('fast-open=true', $hy2FastOpenOff);
+
+        // Shadowrocket ?list=1 URI builders include SR-only params while shared Helper remains 100% pure
+        $vlessServer = [
+            'type' => 'vless', 'name' => 'sg', 'host' => 'sg.example.com', 'port' => 40055,
+            'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp',
+            'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-sg', 'short_id' => '1122'],
+        ];
+        $sharedVlessUri = Helper::buildVlessUri($uuid, $vlessServer);
+        $this->assertStringNotContainsString('tfo=', $sharedVlessUri);
+        $this->assertStringNotContainsString('udp=', $sharedVlessUri);
+        $this->assertStringNotContainsString('peer=', $sharedVlessUri);
+
+        $srVlessUri = Shadowrocket::buildVlessUri($uuid, $vlessServer);
+        $this->assertStringContainsString('tfo=1', $srVlessUri);
+        $this->assertStringContainsString('udp=1', $srVlessUri);
+        $this->assertStringContainsString('peer=www.apple.com', $srVlessUri);
+        $this->assertStringEndsWith("#sg\r\n", $srVlessUri);
+
+        $hy2Server = [
+            'type' => 'hysteria2', 'name' => 'jp-hy2', 'host' => 'jp.example.com',
+            'port' => '30000-35000', 'mport' => '30000-35000',
+            'obfs' => 'salamander', 'obfs_password' => 'secret',
+            'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50,
+            'network_settings' => ['hop_interval' => '15-30'],
+        ];
+        $sharedHy2Uri = Helper::buildHysteria2Uri($uuid, $hy2Server);
+        $this->assertStringNotContainsString('fast-open=', $sharedHy2Uri);
+
+        $srHy2Uri = Shadowrocket::buildHysteria2Uri($uuid, $hy2Server);
+        $this->assertStringContainsString('upmbps=50', $srHy2Uri);
+        $this->assertStringContainsString('downmbps=100', $srHy2Uri);
+        $this->assertStringContainsString('hop-interval=15', $srHy2Uri);
+        $this->assertStringContainsString('fast-open=1', $srHy2Uri);
+        $this->assertStringContainsString('mport=30000-35000', $srHy2Uri);
+        $this->assertStringEndsWith("#jp-hy2\r\n", $srHy2Uri);
+    }
+
+    public function testClashClashMetaStashAndShadowrocketEndToEndHandle(): void
+    {
+        $tmpRoot = sys_get_temp_dir() . '/lotus-e2e-proto-' . bin2hex(random_bytes(6));
+        mkdir($tmpRoot . '/resources/rules', 0700, true);
+        $prevHttpHost = $_SERVER['HTTP_HOST'] ?? null;
+
+        $app = new \Illuminate\Foundation\Application($tmpRoot);
+        $app->instance('config', new \Illuminate\Config\Repository([
+            'v2board' => [
+                'app_name' => 'Panel, Test=1',
+                'app_url' => 'https://panel.example.com',
+                'subscribe_url' => 'https://sub.example.com',
+                'show_subscribe_method' => 0,
+            ],
+        ]));
+        $responseFactory = \Mockery::mock(\Illuminate\Contracts\Routing\ResponseFactory::class);
+        $responseFactory->shouldReceive('make')->andReturnUsing(function ($body, $status = 200, $headers = []) {
+            return new \Illuminate\Http\Response($body, $status, $headers);
+        });
+        $app->instance(\Illuminate\Contracts\Routing\ResponseFactory::class, $responseFactory);
+        $app->instance('request', \Illuminate\Http\Request::create('/api/v1/client/subscribe'));
+        \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+        \Illuminate\Support\Facades\Facade::setFacadeApplication($app);
+
+        try {
+            $clashTpl = \Symfony\Component\Yaml\Yaml::dump([
+                'mixed-port' => 7890,
+                'mode' => 'rule',
+                'proxies' => null,
+                'proxy-groups' => [
+                    ['name' => '$app_name', 'type' => 'select', 'proxies' => ['🚀 节点选择', '♻️ 自动选择', '🔯 故障转移']],
+                    ['name' => '♻️ 自动选择', 'type' => 'url-test', 'proxies' => [], 'url' => 'https://www.gstatic.com/generate_204', 'interval' => 300],
+                    ['name' => '🔯 故障转移', 'type' => 'fallback', 'proxies' => [], 'url' => 'https://www.gstatic.com/generate_204', 'interval' => 300],
+                    ['name' => '🚀 节点选择', 'type' => 'select', 'proxies' => ['🚀 手动切换', '♻️ 自动选择', '🔯 故障转移']],
+                    ['name' => '🚀 手动切换', 'type' => 'select', 'proxies' => []],
+                    ['name' => '🇨🇳 国内', 'type' => 'select', 'proxies' => ['DIRECT', 'REJECT']],
+                    ['name' => '🛑 广告拦截', 'type' => 'select', 'proxies' => ['REJECT', 'DIRECT']],
+                ],
+                'rules' => [
+                    'DOMAIN-SUFFIX,local,DIRECT',
+                    'MATCH,🚀 节点选择',
+                ],
+            ], 6);
+            foreach (['custom.clash.yaml', 'custom.meta.yaml', 'custom.stash.yaml'] as $tplName) {
+                file_put_contents($tmpRoot . '/resources/rules/' . $tplName, $clashTpl);
+            }
+            copy(
+                dirname(__DIR__, 2) . '/resources/rules/default.shadowrocket.conf',
+                $tmpRoot . '/resources/rules/default.shadowrocket.conf'
+            );
+
+            // Simulate the 6 production node shapes (5x VLESS-Reality + 1x Hysteria2) using RFC 5737/2606 placeholders
+            $prodServers = [
+                ['type' => 'v2node', 'protocol' => 'vless', 'name' => 'sg', 'host' => 'sg.example.com', 'port' => 40055, 'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp', 'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-sg', 'short_id' => '1122']],
+                ['type' => 'v2node', 'protocol' => 'vless', 'name' => 'jp', 'host' => 'jp.example.com', 'port' => 40055, 'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp', 'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-jp', 'short_id' => '2233']],
+                ['type' => 'v2node', 'protocol' => 'vless', 'name' => '日本', 'host' => 'ddns.example.com', 'port' => 30019, 'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp', 'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-ddns', 'short_id' => '3344']],
+                ['type' => 'v2node', 'protocol' => 'vless', 'name' => 'us-isp', 'host' => '192.0.2.10', 'port' => 40055, 'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp', 'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-isp', 'short_id' => '4455']],
+                ['type' => 'v2node', 'protocol' => 'vless', 'name' => 'us-cn2', 'host' => '192.0.2.11', 'port' => 40055, 'tls' => 2, 'flow' => 'xtls-rprx-vision', 'network' => 'tcp', 'tls_settings' => ['server_name' => 'www.apple.com', 'public_key' => 'pbk-cn2', 'short_id' => '5566']],
+                ['type' => 'v2node', 'protocol' => 'hysteria2', 'name' => 'jp-hy2', 'host' => '192.0.2.12', 'port' => '30000-35000', 'mport' => '30000-35000', 'obfs' => 'salamander', 'obfs_password' => 'secret', 'server_name' => 'www.bing.com', 'up_mbps' => 100, 'down_mbps' => 50],
+            ];
+            $user = $this->sampleUser();
+
+            // 1) flag=clash (Clash.php) MUST output all 6 active nodes & never inject into AdBlock/CN
+            $clashYaml = (new Clash($user, $prodServers))->handle()->getContent();
+            $clashCfg = \Symfony\Component\Yaml\Yaml::parse($clashYaml);
+            $this->assertCount(6, $clashCfg['proxies']);
+            $clashGroups = array_column($clashCfg['proxy-groups'], null, 'name');
+            $this->assertSame(['REJECT', 'DIRECT'], $clashGroups['🛑 广告拦截']['proxies']);
+            $this->assertSame(['DIRECT', 'REJECT'], $clashGroups['🇨🇳 国内']['proxies']);
+            $this->assertContains('jp-hy2', $clashGroups['🚀 手动切换']['proxies']);
+
+            // 2) flag=clash with 0 servers must cascade-prune empty groups & rewrite MATCH without dangling refs
+            $clashEmptyCfg = \Symfony\Component\Yaml\Yaml::parse((new Clash($user, []))->handle()->getContent());
+            $this->assertSame([], $clashEmptyCfg['proxies']);
+            $emptyGroupNames = array_column($clashEmptyCfg['proxy-groups'], 'name');
+            $this->assertSame(['🇨🇳 国内', '🛑 广告拦截'], $emptyGroupNames);
+            $this->assertSame(['DOMAIN-SUFFIX,local,DIRECT', 'MATCH,DIRECT'], $clashEmptyCfg['rules']);
+
+            // 3) ClashMeta & Stash skip pure REJECT/DIRECT groups and Stash uses `auth` on jp-hy2
+            $metaCfg = \Symfony\Component\Yaml\Yaml::parse((new ClashMeta($user, $prodServers))->handle()->getContent());
+            $metaGroups = array_column($metaCfg['proxy-groups'], null, 'name');
+            $this->assertSame(['REJECT', 'DIRECT'], $metaGroups['🛑 广告拦截']['proxies']);
+            $this->assertSame(['DIRECT', 'REJECT'], $metaGroups['🇨🇳 国内']['proxies']);
+
+            $stashCfg = \Symfony\Component\Yaml\Yaml::parse((new Stash($user, $prodServers))->handle()->getContent());
+            $stashGroups = array_column($stashCfg['proxy-groups'], null, 'name');
+            $this->assertSame(['REJECT', 'DIRECT'], $stashGroups['🛑 广告拦截']['proxies']);
+            $this->assertSame(['DIRECT', 'REJECT'], $stashGroups['🇨🇳 国内']['proxies']);
+            $stashProxies = array_column($stashCfg['proxies'], null, 'name');
+            $this->assertSame($user['uuid'], $stashProxies['jp-hy2']['auth']);
+            $this->assertArrayNotHasKey('password', $stashProxies['jp-hy2']);
+            $this->assertTrue($stashProxies['sg']['reality-opts']['support-x25519mlkem768']);
+            $this->assertSame('xudp', $stashProxies['sg']['packet-encoding']);
+
+            // 4) Shadowrocket .conf: sanitized app_name/node names, valid subs_domain, and clean 0-node fallback
+            $_SERVER['HTTP_HOST'] = 'panel.example.com:443';
+            $srServers = $prodServers;
+            $srServers[0]['name'] = 'sg,1=test';
+            $srConf = (new Shadowrocket($user, $srServers))->handle()->getContent();
+            $this->assertStringStartsWith('#!MANAGED-CONFIG ', $srConf);
+            $this->assertStringContainsString('Panel- Test-1 = select,', $srConf);
+            $this->assertStringContainsString('sg-1-test=vless,', $srConf);
+            $this->assertStringContainsString('DOMAIN,panel.example.com,DIRECT', $srConf);
+            $this->assertStringNotContainsString(',udp=true', $srConf);
+            $this->assertStringContainsString('hop-interval=30', $srConf);
+
+            // Empty subs_domain must NOT emit DOMAIN,,DIRECT; 0 nodes must NOT point url-test/fallback to DIRECT
+            unset($_SERVER['HTTP_HOST']);
+            $app['config']->set('v2board.subscribe_url', '');
+            $app->instance('url', new class {
+                public function to($path) { return $path; }
+            });
+            $srEmptyConf = (new Shadowrocket($user, []))->handle()->getContent();
+            $this->assertStringNotContainsString('DOMAIN,,DIRECT', $srEmptyConf);
+            $this->assertStringNotContainsString('url-test, DIRECT', $srEmptyConf);
+            $this->assertStringNotContainsString('♻️ 自动选择 = url-test', $srEmptyConf);
+            $this->assertStringContainsString('🚀 节点选择 = select, DIRECT', $srEmptyConf);
+            $this->assertStringContainsString('Panel- Test-1 = select, 🚀 节点选择', $srEmptyConf);
+
+            // 5) Shadowrocket ?list=1 node list mode
+            $app->instance('request', \Illuminate\Http\Request::create('/api/v1/client/subscribe?list=1'));
+            $srListRaw = base64_decode((new Shadowrocket($user, $prodServers))->handle()->getContent(), true);
+            $this->assertNotFalse($srListRaw);
+            $this->assertStringContainsString('STATUS=', $srListRaw);
+            $this->assertStringContainsString('vless://', $srListRaw);
+            $this->assertStringContainsString('tfo=1&udp=1&peer=www.apple.com#sg', $srListRaw);
+            $this->assertStringContainsString('hysteria2://', $srListRaw);
+            $this->assertStringContainsString('upmbps=50&downmbps=100&hop-interval=30&fast-open=1#jp-hy2', $srListRaw);
+        } finally {
+            if ($prevHttpHost === null) {
+                unset($_SERVER['HTTP_HOST']);
+            } else {
+                $_SERVER['HTTP_HOST'] = $prevHttpHost;
+            }
+            \Mockery::close();
+            (new \Illuminate\Filesystem\Filesystem())->deleteDirectory($tmpRoot);
+            \Illuminate\Support\Facades\Facade::clearResolvedInstances();
+            \Illuminate\Support\Facades\Facade::setFacadeApplication(null);
+            \Illuminate\Foundation\Application::setInstance(null);
+        }
+    }
+
+    public function testDefaultRuleTemplatesCompliance(): void
+    {
+        $rulesDir = dirname(__DIR__, 2) . '/resources/rules';
+
+        // default.meta.yaml: no deprecated global-client-fingerprint
+        $metaRaw = file_get_contents($rulesDir . '/default.meta.yaml');
+        $this->assertStringNotContainsString('global-client-fingerprint', $metaRaw);
+        $metaCfg = \Symfony\Component\Yaml\Yaml::parse($metaRaw);
+        $this->assertIsArray($metaCfg);
+
+        // default.stash.yaml: valid Stash DNS config (no follow-rules typo, no overseas fallback/geosite)
+        $stashRaw = file_get_contents($rulesDir . '/default.stash.yaml');
+        $this->assertStringNotContainsString('follow-rules', $stashRaw);
+        $stashCfg = \Symfony\Component\Yaml\Yaml::parse($stashRaw);
+        $this->assertSame('silent', $stashCfg['log-level']);
+        $this->assertSame('fake-ip', $stashCfg['dns']['enhanced-mode']);
+        $this->assertFalse($stashCfg['dns']['follow-rule']);
+        $this->assertContains('*.local', $stashCfg['dns']['fake-ip-filter']);
+        $this->assertContains('*.coredevice.local', $stashCfg['dns']['fake-ip-filter']);
+        $this->assertArrayNotHasKey('fallback', $stashCfg['dns']);
+        $this->assertArrayNotHasKey('fallback-filter', $stashCfg['dns']);
+
+        // default.shadowrocket.conf: domestic DoH + domestic fallback, 198.18.0.0/15 only in skip-proxy, clash-sr .list URLs
+        $srRaw = file_get_contents($rulesDir . '/default.shadowrocket.conf');
+        $this->assertStringStartsWith('#!MANAGED-CONFIG $subs_link interval=86400', $srRaw);
+        $this->assertStringContainsString('dns-server = https://dns.alidns.com/dns-query, https://doh.pub/dns-query', $srRaw);
+        $this->assertStringContainsString('fallback-dns-server = 223.5.5.5, 119.29.29.29', $srRaw);
+        $this->assertStringNotContainsString('1.1.1.1', $srRaw);
+        $this->assertStringNotContainsString('8.8.8.8', $srRaw);
+        $this->assertStringContainsString('block-quic = all-proxy', $srRaw);
+        $this->assertStringContainsString('*.coredevice.local', $srRaw);
+        $this->assertStringNotContainsString('reject.yaml', $srRaw);
+        $this->assertStringContainsString('https://rules.996icu.wiki/clash-sr/', $srRaw);
+        $this->assertStringContainsString('🛑 广告拦截 = select, REJECT, DIRECT', $srRaw);
+
+        // 198.18.0.0/15 MUST be in skip-proxy and NEVER in bypass-tun
+        $this->assertSame(1, preg_match('/^skip-proxy\s*=\s*(.+)$/m', $srRaw, $skipMatch));
+        $this->assertStringContainsString('198.18.0.0/15', $skipMatch[1]);
+        $this->assertSame(1, preg_match('/^bypass-tun\s*=\s*(.+)$/m', $srRaw, $tunMatch));
+        $this->assertStringNotContainsString('198.18.0.0/15', $tunMatch[1]);
+        $this->assertStringContainsString('192.0.0.0/24', $tunMatch[1]);
+
+        // No RULE-SET line may carry an invalid 4th `,no-resolve` argument
+        $this->assertSame(0, preg_match('/^RULE-SET,[^,\r\n]+,[^,\r\n]+,no-resolve/mi', $srRaw));
     }
 }

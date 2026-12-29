@@ -370,7 +370,7 @@ class Surge
         $hopping = ServerNormalizer::portHoppingRange($server);
         if ($hopping !== null) {
             $config[] = 'port-hopping=' . ServerNormalizer::surgePortHopping($hopping);
-            $hopInterval = ServerNormalizer::hopInterval($server, 30);
+            $hopInterval = ServerNormalizer::hopIntervalSeconds($server, 30);
             $config[] = "port-hopping-interval={$hopInterval}";
         }
 

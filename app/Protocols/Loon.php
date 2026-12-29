@@ -364,7 +364,7 @@ class Loon
             $ports = ServerNormalizer::singboxServerPorts($hopping);
             if (!empty($ports)) {
                 $config[] = 'server-ports="' . implode(',', $ports) . '"';
-                $hopInterval = ServerNormalizer::hopInterval($server, 30);
+                $hopInterval = ServerNormalizer::hopIntervalSeconds($server, 30);
                 $config[] = "hop-interval={$hopInterval}";
             }
         }

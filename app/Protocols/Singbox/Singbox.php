@@ -590,7 +590,7 @@ class Singbox
         $hopping = ServerNormalizer::portHoppingRange($server);
         if ($hopping !== null) {
             $array['server_ports'] = ServerNormalizer::singboxServerPorts($hopping);
-            $array['hop_interval'] = ServerNormalizer::hopInterval($server, 30) . 's';
+            $array['hop_interval'] = ServerNormalizer::hopIntervalSeconds($server, 30) . 's';
         } else {
             $array['server_port'] = ServerNormalizer::firstPort($server);
         }
